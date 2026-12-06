@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
+import { gunzipSync } from 'node:zlib'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const baseCommit = 'a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e'
@@ -80,4 +81,27 @@ test('compose stack mounts Postgres 18 at /var/lib/postgresql and never hardcode
   assert.doesNotMatch(compose, /:\/var\/lib\/postgresql\/data\b/)
   assert.doesNotMatch(compose, /account\.usesesame\.app/)
   assert.match(compose, /SESAME_MTA_HOOK_OMIT_BODY:\s*"?true"?/)
+})
+
+test('built-in AGPLv3 HTML templates carry Sesame Mail branding and matching 12-char ui.hash', () => {
+  const dir = join(root, 'resources', 'html-templates')
+  const hash = readFileSync(join(dir, 'ui.hash'), 'utf8')
+  assert.match(hash, /^[0-9a-f]{12}$/, 'ui.hash must be exactly 12 lowercase hex characters')
+
+  const uiCss = gunzipSync(readFileSync(join(dir, 'ui.css.min.gz'))).toString('utf8')
+  const uiJs = gunzipSync(readFileSync(join(dir, 'ui.js.min.gz'))).toString('utf8')
+  const loginGz = gunzipSync(readFileSync(join(dir, 'login.html.min.gz'))).toString('utf8')
+  const rsvpGz = gunzipSync(readFileSync(join(dir, 'calendar-rsvp.html.min.gz'))).toString('utf8')
+  const inviteMin = readFileSync(join(dir, 'calendar-invite.html.min'), 'utf8')
+  const alarmMin = readFileSync(join(dir, 'calendar-alarm.html.min'), 'utf8')
+
+  for (const content of [uiCss, uiJs, loginGz, rsvpGz, inviteMin, alarmMin]) {
+    assert.doesNotMatch(content, /#db2d54|#bf1f45|#ff8199/i)
+    assert.doesNotMatch(content, /aria-label="Stalwart"/)
+  }
+  assert.match(uiJs, /aria-label="Sesame Mail"/)
+  assert.match(loginGz, new RegExp(`/ui-${hash}\\.css`))
+  assert.match(loginGz, new RegExp(`/ui-${hash}\\.js`))
+  assert.match(rsvpGz, new RegExp(`\\.\\./ui-${hash}\\.css`))
+  assert.match(rsvpGz, new RegExp(`\\.\\./ui-${hash}\\.js`))
 })
