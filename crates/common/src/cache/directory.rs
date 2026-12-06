@@ -4,14 +4,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use crate::{Server, auth::DomainCache, cache::invalidate::CacheInvalidationBuilder};
+use crate::{
+    Server, auth::DomainCache, cache::invalidate::CacheInvalidationBuilder,
+    storage::encryption::PublicKeyParse,
+};
 use compact_str::CompactString;
 use registry::{
     schema::{
+        enums::{HeaderProtection, StorageQuota},
         prelude::{Object, ObjectInner, ObjectType},
         structs::{
-            Account, Credential, EmailAlias, GroupAccount, PasswordCredential, Roles, UserAccount,
-            UserRoles,
+            Account, Credential, EmailAlias, EncryptionAtRest, EncryptionSettings, GroupAccount,
+            PasswordCredential, PublicKey, Roles, UserAccount, UserRoles,
         },
     },
     types::{datetime::UTCDateTime, id::ObjectId, list::List},
@@ -110,22 +114,49 @@ impl Server {
                     .description
                     .filter(|description| current_user.description.as_ref() != Some(description));
                 let mut new_aliases = Vec::new();
-                for alias in account.email_aliases {
-                    if let Some((local, alias_domain)) = self.validate_alias(&alias).await?
+                let mut desired_alias_keys = Vec::new();
+                for alias in &account.email_aliases {
+                    if let Some((local, alias_domain)) = self.validate_alias(alias).await?
                         && alias_domain.is_same_tenant(&domain)
-                        && self
+                    {
+                        let local_lc = local.to_ascii_lowercase();
+                        desired_alias_keys.push((local_lc.clone(), Id::from(alias_domain.id)));
+                        if self
                             .rcpt_id_from_parts(local, alias_domain.id)
                             .await?
                             .is_none()
-                    {
-                        new_aliases.push(EmailAlias {
-                            name: local.to_string(),
-                            domain_id: Id::from(alias_domain.id),
-                            enable: true,
-                            description: None,
-                        });
+                        {
+                            new_aliases.push(EmailAlias {
+                                name: local.to_string(),
+                                domain_id: Id::from(alias_domain.id),
+                                enable: true,
+                                description: None,
+                            });
+                        }
                     }
                 }
+                let remove_stale_aliases = account.authoritative_aliases
+                    && current_user.aliases.iter().any(|existing| {
+                        !desired_alias_keys.iter().any(|(name, dom_id)| {
+                            existing.domain_id == *dom_id && existing.name.eq_ignore_ascii_case(name)
+                        })
+                    });
+                let desired_quota = account.quota_bytes.filter(|quota| {
+                    current_user
+                        .quotas
+                        .get(&StorageQuota::MaxDiskQuota)
+                        .copied()
+                        != Some(*quota)
+                });
+                let new_encryption = self
+                    .resolve_synced_encryption(
+                        account_id,
+                        &current_user.encryption_at_rest,
+                        account.pgp_public_key.as_deref(),
+                        account.pgp_fingerprint.as_deref(),
+                    )
+                    .await
+                    .caused_by(trc::location!())?;
                 let mut new_member_group_ids = None;
                 if let Some(groups) = account.groups {
                     let mut member_group_ids = Vec::with_capacity(groups.len());
@@ -153,6 +184,9 @@ impl Server {
                 let has_changes = secret.is_some()
                     || description.is_some()
                     || !new_aliases.is_empty()
+                    || remove_stale_aliases
+                    || desired_quota.is_some()
+                    || new_encryption.is_some()
                     || new_member_group_ids.is_some();
 
                 if has_changes {
@@ -163,8 +197,29 @@ impl Server {
                     if description.is_some() {
                         updated_account.description = description;
                     }
+                    if remove_stale_aliases {
+                        let retained: Vec<EmailAlias> = updated_account
+                            .aliases
+                            .into_iter()
+                            .filter(|existing| {
+                                desired_alias_keys.iter().any(|(name, dom_id)| {
+                                    existing.domain_id == *dom_id
+                                        && existing.name.eq_ignore_ascii_case(name)
+                                })
+                            })
+                            .collect();
+                        updated_account.aliases = List::from_iter(retained);
+                    }
                     for alias in new_aliases {
                         updated_account.aliases.push(alias);
+                    }
+                    if let Some(quota) = desired_quota {
+                        updated_account
+                            .quotas
+                            .set(StorageQuota::MaxDiskQuota, quota);
+                    }
+                    if let Some(encryption) = new_encryption {
+                        updated_account.encryption_at_rest = encryption;
                     }
                     if let Some(member_group_ids) = new_member_group_ids {
                         updated_account.member_group_ids = member_group_ids.into();
@@ -253,6 +308,12 @@ impl Server {
                         .into(),
                     );
                 }
+                let mut quotas = utils::map::vec_map::VecMap::new();
+                if let Some(quota) = account.quota_bytes {
+                    quotas.set(StorageQuota::MaxDiskQuota, quota);
+                }
+                let pgp_public_key = account.pgp_public_key;
+                let pgp_fingerprint = account.pgp_fingerprint;
                 let account = Object::from(Account::User(UserAccount {
                     name: local.to_string(),
                     domain_id: Id::from(domain.id),
@@ -260,6 +321,7 @@ impl Server {
                     created_at: UTCDateTime::now(),
                     description: account.description,
                     member_group_ids: member_group_ids.into(),
+                    quotas,
                     // SPDX-SnippetBegin
                     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
@@ -290,8 +352,82 @@ impl Server {
                             .await
                             .caused_by(trc::location!())?;
 
+                        let account_id = id.document_id();
+                        if pgp_public_key.is_some() {
+                            let stored_account = self
+                                .registry()
+                                .get(ObjectId::new(ObjectType::Account, Id::from(account_id)))
+                                .await
+                                .caused_by(trc::location!())?
+                                .ok_or_else(|| {
+                                    trc::AuthEvent::Error
+                                        .into_err()
+                                        .details("Newly created account could not be reloaded for encryption sync")
+                                        .ctx(trc::Key::AccountId, account_id)
+                                })?;
+                            let encryption = self
+                                .resolve_synced_encryption(
+                                    account_id,
+                                    &EncryptionAtRest::Disabled,
+                                    pgp_public_key.as_deref(),
+                                    pgp_fingerprint.as_deref(),
+                                )
+                                .await
+                                .caused_by(trc::location!())?
+                                .ok_or_else(|| {
+                                    trc::AuthEvent::Error
+                                        .into_err()
+                                        .details("Encryption sync produced no encryption settings for new account")
+                                        .ctx(trc::Key::AccountId, account_id)
+                                })?;
+                            let ObjectInner::Account(inner) = &stored_account.inner else {
+                                return Err(trc::AuthEvent::Error
+                                    .into_err()
+                                    .details("Reloaded object is not an account")
+                                    .ctx(trc::Key::AccountId, account_id));
+                            };
+                            let Account::User(user) = inner.as_ref() else {
+                                return Err(trc::AuthEvent::Error
+                                    .into_err()
+                                    .details("Reloaded account is not a user account")
+                                    .ctx(trc::Key::AccountId, account_id));
+                            };
+                            let mut with_enc = user.clone();
+                            with_enc.encryption_at_rest = encryption;
+                            let updated = Object::from(Account::User(with_enc));
+                            match self
+                                .registry()
+                                .write(RegistryWrite::update(
+                                    Id::from(account_id),
+                                    &updated,
+                                    &stored_account,
+                                ))
+                                .await
+                                .caused_by(trc::location!())?
+                            {
+                                RegistryWriteResult::Success(upd_id) => {
+                                    let mut enc_inv = CacheInvalidationBuilder::default();
+                                    enc_inv.process_update(upd_id, &stored_account, &updated);
+                                    self.invalidate_caches(enc_inv)
+                                        .await
+                                        .caused_by(trc::location!())?;
+                                    return Ok(AccountWithId {
+                                        id: account_id,
+                                        account: updated.into(),
+                                    });
+                                }
+                                failure => {
+                                    return Err(trc::AuthEvent::Error
+                                        .into_err()
+                                        .caused_by(trc::location!())
+                                        .details("Failed to enable encryption at rest on newly created account")
+                                        .reason(failure));
+                                }
+                            }
+                        }
+
                         Ok(AccountWithId {
-                            id: id.document_id(),
+                            id: account_id,
                             account: account.into(),
                         })
                     }
@@ -302,6 +438,126 @@ impl Server {
                         .reason(failure)),
                 }
             }
+        }
+    }
+
+    async fn resolve_synced_encryption(
+        &self,
+        account_id: u32,
+        current: &EncryptionAtRest,
+        pgp_public_key: Option<&str>,
+        pgp_fingerprint: Option<&str>,
+    ) -> trc::Result<Option<EncryptionAtRest>> {
+        let Some(armor) = pgp_public_key.map(str::trim).filter(|k| !k.is_empty()) else {
+            return Ok(None);
+        };
+        let candidate_pk = PublicKey {
+            account_id: Id::from(account_id),
+            key: armor.to_string(),
+            description: format!("sesame:{}", pgp_fingerprint.unwrap_or("active")),
+            strict_key_wrap_encoding: false,
+            authenticated_encryption: true,
+            created_at: UTCDateTime::now(),
+            ..Default::default()
+        };
+        let now = store::write::now();
+        let parsed = candidate_pk.parse_keys(now).map_err(|err| {
+            trc::AuthEvent::Error
+                .into_err()
+                .details("Rejected unparseable OpenPGP public key from directory")
+                .reason(format!("{err:?}"))
+        })?;
+        if parsed.expires_at.is_some_and(|exp| exp <= now) {
+            return Err(trc::AuthEvent::Error
+                .into_err()
+                .details("Rejected expired OpenPGP public key from directory"));
+        }
+
+        if let EncryptionAtRest::Enabled(settings) = current
+            && let Some(existing_obj) = self
+                .registry()
+                .get(ObjectId::new(
+                    ObjectType::PublicKey,
+                    settings.public_key,
+                ))
+                .await
+                .caused_by(trc::location!())?
+            && let ObjectInner::PublicKey(existing_pk) = &existing_obj.inner
+        {
+            if existing_pk.key.trim() == armor
+                && settings.encrypt_on_append
+                && !settings.allow_spam_training
+                && settings.header_protection == HeaderProtection::NoConfidentiality
+            {
+                return Ok(None);
+            }
+            if existing_pk.description.starts_with("sesame:") {
+                let updated_pk_obj = Object::from(candidate_pk);
+                match self
+                    .registry()
+                    .write(RegistryWrite::update(
+                        settings.public_key,
+                        &updated_pk_obj,
+                        &existing_obj,
+                    ))
+                    .await
+                    .caused_by(trc::location!())?
+                {
+                    RegistryWriteResult::Success(upd_id) => {
+                        let mut inv = CacheInvalidationBuilder::default();
+                        inv.process_update(upd_id, &existing_obj, &updated_pk_obj);
+                        self.invalidate_caches(inv)
+                            .await
+                            .caused_by(trc::location!())?;
+                        if settings.encrypt_on_append
+                            && !settings.allow_spam_training
+                            && settings.header_protection == HeaderProtection::NoConfidentiality
+                        {
+                            return Ok(None);
+                        }
+                        return Ok(Some(EncryptionAtRest::Enabled(EncryptionSettings {
+                            public_key: settings.public_key,
+                            header_protection: HeaderProtection::NoConfidentiality,
+                            encrypt_on_append: true,
+                            allow_spam_training: false,
+                        })));
+                    }
+                    failure => {
+                        return Err(trc::AuthEvent::Error
+                            .into_err()
+                            .caused_by(trc::location!())
+                            .details("Failed to update OpenPGP public key from directory")
+                            .reason(failure));
+                    }
+                }
+            }
+        }
+
+        let pk_obj = Object::from(candidate_pk);
+        match self
+            .registry()
+            .write(RegistryWrite::insert(&pk_obj))
+            .await
+            .caused_by(trc::location!())?
+        {
+            RegistryWriteResult::Success(id) => {
+                let mut inv = CacheInvalidationBuilder::default();
+                inv.process_create(&pk_obj);
+                self.invalidate_caches(inv)
+                    .await
+                    .caused_by(trc::location!())?;
+                Ok(Some(EncryptionAtRest::Enabled(EncryptionSettings {
+                    public_key: id.id().into(),
+                    header_protection: HeaderProtection::NoConfidentiality,
+                    encrypt_on_append: true,
+                    allow_spam_training: false,
+                })))
+            }
+            failure => Err(trc::AuthEvent::Error
+                .into_err()
+                .caused_by(trc::location!())
+                .details("Failed to synchronize OpenPGP public key from directory")
+                .reason(failure)),
         }
     }
 

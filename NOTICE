@@ -1,0 +1,26 @@
+Sesame Mail Engine
+Copyright (C) 2026 Sesame Contributors
+
+This software is a modified version of Stalwart Mail Server, originally
+developed by Stalwart Labs LLC <hello@stalw.art> and licensed under the
+GNU Affero General Public License version 3 only (AGPL-3.0-only).
+
+Upstream repository: https://github.com/stalwartlabs/stalwart
+Base upstream release: v1.2.3 (commit a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e)
+
+All builds of Sesame Mail Engine strictly disable proprietary features
+(--no-default-features --features "sqlite postgres rocks s3 keep") and
+exclude all LicenseRef-SEL enterprise code.
+
+Summary of modifications by Sesame Contributors:
+- Added isolated SesameDirectory backend in crates/directory/src/backend/sesame/
+- Extended crates/common/src/cache/directory.rs for authoritative alias,
+  storage quota, and OpenPGP public-key at-rest encryption synchronization
+- Added zero-body metadata-only MTA hook payload option in
+  crates/smtp/src/inbound/hooks/
+- Applied Sesame Mail branding and trimmed AGPL-3.0-only Dockerfile build
+- Added automated fork-boundary verification script and Postgres 18 deploy bundle
+
+Full AGPL-3.0-only license text is preserved in LICENSES/AGPL-3.0-only.txt.
+Corresponding source code for deployed binaries is published in full in
+accordance with AGPL-3.0-only Section 13.

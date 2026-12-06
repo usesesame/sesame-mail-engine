@@ -1,0 +1,46 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${SESAME_MAIL_DB_USER:-sesamemail}
+      POSTGRES_PASSWORD: ${SESAME_MAIL_DB_PASSWORD:?set SESAME_MAIL_DB_PASSWORD with URL-safe alphanumeric characters}
+      POSTGRES_DB: ${SESAME_MAIL_DB_NAME:-sesamemail}
+    volumes:
+      - mail_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  mail-engine:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SESAME_MAIL_DIRECTORY_URL: ${SESAME_MAIL_DIRECTORY_URL:?set SESAME_MAIL_DIRECTORY_URL to your sesame-server internal URL}
+      SESAME_MAIL_INTERNAL_SECRET: ${SESAME_MAIL_INTERNAL_SECRET:?set SESAME_MAIL_INTERNAL_SECRET (at least 32 characters)}
+      SESAME_MAIL_CACHE_TTL_SECS: ${SESAME_MAIL_CACHE_TTL_SECS:-10}
+      SESAME_MTA_HOOK_OMIT_BODY: "true"
+      SESAME_OIDC_ISSUER: ${SESAME_OIDC_ISSUER:?set SESAME_OIDC_ISSUER to your OIDC issuer URL}
+      SESAME_SMTP_RELAY_HOST: ${SESAME_SMTP_RELAY_HOST:-}
+    ports:
+      - "25:25"
+      - "465:465"
+      - "587:587"
+      - "993:993"
+      - "4190:4190"
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - mail_config:/etc/stalwart
+      - mail_data:/var/lib/stalwart
+
+volumes:
+  mail_pgdata:
+  mail_config:
+  mail_data:

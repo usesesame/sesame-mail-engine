@@ -7,17 +7,19 @@
 use common::config::smtp::session::MTAHook;
 use utils::HttpLimitResponse;
 
-use super::Response;
+use super::{Response, message::SESAME_OMIT_BODY_HEADER};
 
 pub(super) async fn send_mta_hook_request(
     mta_hook: &MTAHook,
     payload: Vec<u8>,
 ) -> Result<Response, String> {
+    let mut headers = mta_hook.headers.clone();
+    headers.remove(SESAME_OMIT_BODY_HEADER);
     let response = mta_hook
         .client
         .post(&mta_hook.url)
         .timeout(mta_hook.timeout)
-        .headers(mta_hook.headers.clone())
+        .headers(headers)
         .body(payload)
         .send()
         .await

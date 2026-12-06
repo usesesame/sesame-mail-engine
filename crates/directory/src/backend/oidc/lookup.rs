@@ -401,6 +401,13 @@ impl OpenIdDirectory {
                 .and_then(|v| v.as_str())
                 .filter(|name| !name.is_empty())
                 .map(|s| s.to_string()),
+            oidc_subject: claims
+                .get("sub")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|sub| !sub.is_empty())
+                .map(str::to_string),
+            ..Default::default()
         }
     }
 

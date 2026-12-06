@@ -17,11 +17,42 @@ use crate::{
     queue::QueueId,
 };
 use ahash::AHashMap;
-use common::{DAEMON_NAME, config::smtp::session::Stage, expr::Bump, network::SessionStream};
+use common::{
+    DAEMON_NAME,
+    config::smtp::session::{MTAHook, Stage},
+    expr::Bump,
+    network::SessionStream,
+};
 use compact_str::ToCompactString;
 use mail_auth::AuthenticatedMessage;
-use std::time::Instant;
+use std::{borrow::Cow, time::Instant};
 use trc::MtaHookEvent;
+
+pub const SESAME_OMIT_BODY_HEADER: &str = "x-sesame-omit-body";
+
+pub(crate) fn env_omits_body() -> bool {
+    std::env::var("SESAME_MTA_HOOK_OMIT_BODY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+pub(crate) fn hook_omits_body_with_env(
+    headers: &reqwest::header::HeaderMap,
+    env_enforced: bool,
+) -> bool {
+    if env_enforced {
+        return true;
+    }
+    headers
+        .get_all(SESAME_OMIT_BODY_HEADER)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|text| matches!(text.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+pub(crate) fn hook_omits_body(mta_hook: &MTAHook) -> bool {
+    hook_omits_body_with_env(&mta_hook.headers, env_omits_body())
+}
 
 impl<T: SessionStream> Session<T> {
     pub async fn run_mta_hooks(
@@ -37,7 +68,8 @@ impl<T: SessionStream> Session<T> {
 
         let mut modifications = Vec::new();
         let mut arena = Bump::new();
-        let mut payload = None;
+        let mut payload_full = None;
+        let mut payload_omit_body = None;
         for (idx, mta_hook) in mta_hooks.iter().enumerate() {
             if !mta_hook.run_on_stage.contains(&stage)
                 || !self
@@ -50,15 +82,23 @@ impl<T: SessionStream> Session<T> {
             }
 
             let time = Instant::now();
-            let has_next = mta_hooks
+            let omit_body = hook_omits_body(mta_hook);
+            let has_next_same_mode = mta_hooks
                 .get(idx + 1..)
                 .unwrap_or_default()
                 .iter()
-                .any(|next| next.run_on_stage.contains(&stage));
-            let result = match payload
-                .get_or_insert_with(|| self.mta_hook_payload(stage, message, queue_id))
-            {
-                Ok(body) if has_next => send_mta_hook_request(mta_hook, body.clone()).await,
+                .any(|next| next.run_on_stage.contains(&stage) && hook_omits_body(next) == omit_body);
+            let slot = if omit_body {
+                &mut payload_omit_body
+            } else {
+                &mut payload_full
+            };
+            let result = match slot.get_or_insert_with(|| {
+                self.mta_hook_payload_with_options(stage, message, queue_id, omit_body)
+            }) {
+                Ok(body) if has_next_same_mode => {
+                    send_mta_hook_request(mta_hook, body.clone()).await
+                }
                 Ok(body) => send_mta_hook_request(mta_hook, std::mem::take(body)).await,
                 Err(err) => Err(err.clone()),
             };
@@ -196,6 +236,16 @@ impl<T: SessionStream> Session<T> {
         message: Option<&AuthenticatedMessage<'_>>,
         queue_id: Option<QueueId>,
     ) -> Result<Vec<u8>, String> {
+        self.mta_hook_payload_with_options(stage, message, queue_id, env_omits_body())
+    }
+
+    pub fn mta_hook_payload_with_options(
+        &self,
+        stage: Stage,
+        message: Option<&AuthenticatedMessage<'_>>,
+        queue_id: Option<QueueId>,
+        omit_body: bool,
+    ) -> Result<Vec<u8>, String> {
         let (tls_version, tls_cipher) = self.stream.tls_version_and_cipher();
         let request = Request {
             context: Context {
@@ -250,23 +300,45 @@ impl<T: SessionStream> Session<T> {
                     })
                     .collect(),
             }),
-            message: message.map(|message| Message {
-                headers: message
-                    .headers()
-                    .iter()
-                    .map(|(k, v)| (String::from_utf8_lossy(k), String::from_utf8_lossy(v)))
-                    .collect(),
-                server_headers: vec![],
-                contents: String::from_utf8_lossy(message.raw_body()),
-                size: message.raw_message().len(),
+            message: message.map(|message| {
+                build_hook_message(message, omit_body)
             }),
         };
 
-        let size = message.map_or(0, |message| message.raw_message().len());
+        let size = if omit_body {
+            0
+        } else {
+            message.map_or(0, |message| message.raw_message().len())
+        };
         let mut payload = Vec::with_capacity(size + (size / 8) + 1024);
         serde_json::to_writer(&mut payload, &request)
             .map_err(|err| format!("Failed to serialize Hook request: {}", err))?;
         Ok(payload)
+    }
+}
+
+pub(crate) fn build_hook_message<'x>(
+    message: &'x AuthenticatedMessage<'x>,
+    omit_body: bool,
+) -> Message<'x> {
+    if omit_body {
+        Message {
+            headers: Vec::new(),
+            server_headers: Vec::new(),
+            contents: Cow::Borrowed(""),
+            size: message.raw_message().len(),
+        }
+    } else {
+        Message {
+            headers: message
+                .headers()
+                .iter()
+                .map(|(k, v)| (String::from_utf8_lossy(k), String::from_utf8_lossy(v)))
+                .collect(),
+            server_headers: Vec::new(),
+            contents: String::from_utf8_lossy(message.raw_body()),
+            size: message.raw_message().len(),
+        }
     }
 }
 
@@ -284,4 +356,41 @@ fn flatten_parameters(parameters: AHashMap<String, Option<String>>) -> String {
     }
 
     arguments
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SESAME_OMIT_BODY_HEADER, build_hook_message, hook_omits_body_with_env};
+    use mail_auth::AuthenticatedMessage;
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn omit_body_excludes_raw_body_and_headers_while_keeping_exact_size() {
+        let raw = b"From: sender@example.test\r\nSubject: Secret Subject\r\n\r\nTop secret email body content!\r\n";
+        let parsed = AuthenticatedMessage::parse(raw).expect("parse test email");
+
+        let omitted = build_hook_message(&parsed, true);
+        let serialized = serde_json::to_string(&omitted).expect("serialize omitted message");
+        assert_eq!(omitted.size, raw.len());
+        assert!(omitted.headers.is_empty());
+        assert!(omitted.contents.is_empty());
+        assert!(!serialized.contains("Top secret email body"));
+        assert!(!serialized.contains("Secret Subject"));
+
+        let full = build_hook_message(&parsed, false);
+        assert_eq!(full.size, raw.len());
+        assert!(!full.headers.is_empty());
+        assert!(full.contents.contains("Top secret email body"));
+    }
+
+    #[test]
+    fn omit_body_env_floor_cannot_be_overridden_by_false_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(SESAME_OMIT_BODY_HEADER, HeaderValue::from_static("false"));
+        assert!(hook_omits_body_with_env(&headers, true));
+        assert!(!hook_omits_body_with_env(&headers, false));
+
+        headers.append(SESAME_OMIT_BODY_HEADER, HeaderValue::from_static("true"));
+        assert!(hook_omits_body_with_env(&headers, false));
+    }
 }

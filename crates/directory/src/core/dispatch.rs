@@ -22,6 +22,7 @@ impl Directory {
             Directory::Ldap(store) => store.authenticate(credentials, verifier).await,
             Directory::Sql(store) => store.authenticate(credentials, verifier).await,
             Directory::OpenId(store) => store.authenticate(credentials).await,
+            Directory::Sesame(store) => store.authenticate(credentials).await,
             Directory::Unavailable(directory) => Err(directory.error()),
         }
         .caused_by(trc::location!())
@@ -34,6 +35,7 @@ impl Directory {
     ) -> trc::Result<ExternalToken> {
         match &self {
             Directory::OpenId(store) => store.authenticate_token(token, ctx).await,
+            Directory::Sesame(store) => store.authenticate_token(token, ctx).await,
             Directory::Unavailable(directory) => Err(directory.error()),
             _ => Err(trc::AuthEvent::Error
                 .into_err()
@@ -46,7 +48,8 @@ impl Directory {
         match &self {
             Directory::Ldap(store) => store.recipient(address).await,
             Directory::Sql(store) => store.recipient(address).await,
-            Directory::OpenId(_) => Ok(Recipient::Invalid), // OIDC directories do not support recipient lookups
+            Directory::OpenId(_) => Ok(Recipient::Invalid),
+            Directory::Sesame(store) => store.recipient(address).await,
             Directory::Unavailable(directory) => Err(directory.error()),
         }
         .caused_by(trc::location!())
@@ -54,7 +57,7 @@ impl Directory {
 
     pub fn has_bearer_token_support(&self) -> bool {
         match &self {
-            Directory::OpenId(_) => true,
+            Directory::OpenId(_) | Directory::Sesame(_) => true,
             Directory::Unavailable(directory) => directory.directory_type() == DirectoryType::Oidc,
             _ => false,
         }
@@ -63,7 +66,8 @@ impl Directory {
     pub fn can_lookup_recipients(&self) -> bool {
         match &self {
             Directory::OpenId(_) => false,
-            Directory::Unavailable(directory) => directory.directory_type() != DirectoryType::Oidc,
+            Directory::Sesame(_) => true,
+            Directory::Unavailable(directory) => directory.can_lookup_recipients(),
             _ => true,
         }
     }
@@ -71,6 +75,7 @@ impl Directory {
     pub fn accepts_oidc_issuer(&self, issuer: &str) -> bool {
         match &self {
             Directory::OpenId(directory) => directory.accepts_issuer(issuer),
+            Directory::Sesame(directory) => directory.accepts_issuer(issuer),
             _ => false,
         }
     }
@@ -78,6 +83,7 @@ impl Directory {
     pub fn oidc_discovery_document(&self) -> Option<&OidcDiscovery> {
         match &self {
             Directory::OpenId(directory) => Some(&directory.discovery),
+            Directory::Sesame(directory) => Some(&directory.oidc.discovery),
             _ => None,
         }
     }

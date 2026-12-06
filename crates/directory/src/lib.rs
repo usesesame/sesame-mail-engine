@@ -6,7 +6,7 @@
 
 #![warn(clippy::large_futures)]
 
-use crate::backend::oidc::OpenIdDirectory;
+use crate::backend::{oidc::OpenIdDirectory, sesame::SesameDirectory};
 use backend::{ldap::LdapDirectory, sql::SqlDirectory};
 use deadpool::managed::PoolError;
 use ldap3::LdapError;
@@ -34,24 +34,36 @@ pub enum Directory {
     Ldap(LdapDirectory),
     Sql(SqlDirectory),
     OpenId(OpenIdDirectory),
+    Sesame(SesameDirectory),
     Unavailable(UnavailableDirectory),
 }
 
 pub struct UnavailableDirectory {
     directory_type: DirectoryType,
+    can_lookup_recipients: bool,
     error: String,
 }
 
 impl UnavailableDirectory {
     pub fn new(directory_type: DirectoryType, error: impl Into<String>) -> Self {
         Self {
+            can_lookup_recipients: directory_type != DirectoryType::Oidc,
             directory_type,
             error: error.into(),
         }
     }
 
+    pub fn with_recipient_lookup(mut self, enabled: bool) -> Self {
+        self.can_lookup_recipients = enabled;
+        self
+    }
+
     pub fn directory_type(&self) -> DirectoryType {
         self.directory_type
+    }
+
+    pub fn can_lookup_recipients(&self) -> bool {
+        self.can_lookup_recipients
     }
 
     pub fn error(&self) -> trc::Error {
@@ -76,6 +88,11 @@ pub struct Account {
     pub secret: Option<String>,
     pub groups: Option<Vec<String>>,
     pub description: Option<String>,
+    pub oidc_subject: Option<String>,
+    pub authoritative_aliases: bool,
+    pub quota_bytes: Option<u64>,
+    pub pgp_public_key: Option<String>,
+    pub pgp_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

@@ -6,7 +6,12 @@
 
 use crate::{
     Directories, Directory, UnavailableDirectory,
-    backend::{ldap::LdapDirectory, oidc::OpenIdDirectory, sql::SqlDirectory},
+    backend::{
+        ldap::LdapDirectory,
+        oidc::OpenIdDirectory,
+        sesame::{SesameConfig, SesameDirectory},
+        sql::SqlDirectory,
+    },
 };
 use registry::schema::{
     prelude::ObjectType,
@@ -22,19 +27,35 @@ impl Directories {
         for directory in bp.list_infallible::<structs::Directory>().await {
             let id = directory.id;
             let directory_type = directory.object.object_type();
+            let mut force_recipient_lookup = false;
             let result = match directory.object {
                 structs::Directory::Ldap(directory) => LdapDirectory::open(directory).await,
                 structs::Directory::Sql(directory) => {
                     SqlDirectory::open(directory, &bp.data_store).await
                 }
-                structs::Directory::Oidc(directory) => OpenIdDirectory::open(directory).await,
+                structs::Directory::Oidc(directory) => match SesameConfig::from_env() {
+                    Ok(Some(sesame_cfg)) => {
+                        force_recipient_lookup = true;
+                        SesameDirectory::open(directory, sesame_cfg).await
+                    }
+                    Ok(None) => OpenIdDirectory::open(directory).await,
+                    Err(err) => {
+                        force_recipient_lookup = true;
+                        Err(err)
+                    }
+                },
             };
 
             let directory = match result {
                 Ok(directory) => directory,
                 Err(err) => {
                     bp.build_warning(id, err.clone());
-                    Directory::Unavailable(UnavailableDirectory::new(directory_type, err))
+                    let unavailable = UnavailableDirectory::new(directory_type, err);
+                    Directory::Unavailable(if force_recipient_lookup {
+                        unavailable.with_recipient_lookup(true)
+                    } else {
+                        unavailable
+                    })
                 }
             };
             directories.insert(id.id().id() as u32, Arc::new(directory));
