@@ -17,6 +17,7 @@ const allowedPrefixes = [
 ]
 
 const allowedExactFiles = new Set([
+  'AGENTS.md',
   'Dockerfile',
   'NOTICE',
   'crates/common/src/lib.rs',
