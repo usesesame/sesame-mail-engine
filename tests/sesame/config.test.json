@@ -1,0 +1,12 @@
+{
+  "@type": "PostgreSql",
+  "host": "127.0.0.1",
+  "port": 55480,
+  "database": "sesamemail",
+  "authUsername": "sesamemail",
+  "authSecret": {
+    "@type": "EnvironmentVariable",
+    "variableName": "SESAME_MAIL_DB_PASSWORD"
+  },
+  "poolMaxConnections": 10
+}

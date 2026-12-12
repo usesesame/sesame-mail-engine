@@ -1,0 +1,204 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { RegistryClient, desiredObjects, provision, readSettings } from './provision.mjs';
+
+const env = {
+  SESAME_MAIL_ADMIN_URL: 'http://mail-setup:8080',
+  SESAME_MAIL_SETUP_PASSWORD: 'fictional-setup-password',
+  SESAME_MAIL_HOSTNAME: 'mail.example.test',
+  SESAME_MAIL_PRIMARY_DOMAIN: 'example.test',
+  SESAME_MAIL_ALLOWED_DOMAINS: 'alias.example.test',
+  SESAME_MAIL_ORIGIN: 'https://mail-app.example.test',
+  SESAME_OIDC_ISSUER: 'https://api.example.test',
+  SESAME_MAIL_DIRECTORY_URL: 'https://api.example.test/',
+  SESAME_MAIL_INTERNAL_SECRET: 'fictional-internal-secret-0123456789abcdef',
+};
+
+const singletons = new Set(['SystemSettings', 'Authentication', 'Http', 'Asn']);
+const immutableNames = new Set(['NetworkListener', 'MtaRoute']);
+const singletonDefaults = { Asn: { '@type': 'Disabled' } };
+
+function fakeEngine(seed = {}) {
+  const store = new Map();
+  let next = 1;
+  for (const [type, objects] of Object.entries(seed)) {
+    const ids = singletons.has(type) ? ['singleton'] : objects.map(() => `s${next++}`);
+    store.set(type, new Map(objects.map((object, index) => [ids[index], structuredClone(object)])));
+  }
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    if (url.endsWith('/jmap/session')) {
+      return Response.json({ apiUrl: '/jmap', primaryAccounts: { 'urn:stalwart:jmap': 'admin-account' } });
+    }
+    const body = JSON.parse(init.body);
+    const [[method, args]] = body.methodCalls;
+    calls.push([method, args]);
+    const [, type, verb] = /^x:([A-Za-z]+)\/(get|set)$/.exec(method);
+    const objects = store.get(type) ?? new Map();
+    store.set(type, objects);
+    if (verb === 'get') {
+      const visible = [...objects].filter(([id]) => (args.ids === null ? !singletons.has(type) : args.ids.includes(id)));
+      return Response.json({
+        methodResponses: [[method, { list: visible.map(([id, object]) => ({ id, ...object })) }, '0']],
+      });
+    }
+    const result = { created: {}, updated: {}, destroyed: [], notUpdated: {} };
+    for (const [key, object] of Object.entries(args.create ?? {})) {
+      const id = singletons.has(type) ? 'singleton' : `n${next++}`;
+      objects.set(id, { ...objects.get(id), ...structuredClone(object) });
+      result.created[key] = { id };
+    }
+    for (const [id, patch] of Object.entries(args.update ?? {})) {
+      if (!objects.has(id) && !(singletons.has(type) && id === 'singleton')) {
+        result.notUpdated[id] = { type: 'notFound' };
+      } else if (immutableNames.has(type) && 'name' in patch) {
+        result.notUpdated[id] = { type: 'invalidPatch', description: 'Cannot modify read-only property' };
+      } else {
+        const current = objects.get(id);
+        const replaced = current && patch['@type'] && patch['@type'] !== current['@type'];
+        const merged = { ...(replaced ? {} : current), ...structuredClone(patch) };
+        const storesNothing = !current && singletonDefaults[type] && JSON.stringify(merged) === JSON.stringify(singletonDefaults[type]);
+        if (!storesNothing) objects.set(id, merged);
+        result.updated[id] = null;
+      }
+    }
+    for (const id of args.destroy ?? []) {
+      objects.delete(id);
+      result.destroyed.push(id);
+    }
+    return Response.json({ methodResponses: [[method, result, '0']] });
+  };
+  const firstNormalStart = () => {
+    const asn = store.get('Asn') ?? new Map();
+    store.set('Asn', asn);
+    if (!asn.has('singleton')) asn.set('singleton', { '@type': 'Resource', asnUrls: { 'https://github.com/sapics/ip-location-db/releases/download/latest/origin-asn-ipv4.csv': true } });
+  };
+  return { store, calls, fetchImpl, firstNormalStart, list: (type) => [...(store.get(type) ?? new Map()).values()] };
+}
+
+const upstreamDefaults = {
+  NetworkListener: ['smtp', 'submissions', 'imaps', 'pop3s', 'sieve', 'https', 'http'].map((name) => ({ name })),
+  MtaRoute: [
+    { '@type': 'Mx', name: 'mx' },
+    { '@type': 'Local', name: 'local' },
+  ],
+  Application: [{ enable: true, resourceUrl: 'https://github.com/stalwartlabs/webui/releases/download/v2/webui.zip' }],
+  Asn: [{ '@type': 'Resource' }],
+  Http: [{ usePermissiveCors: false }],
+  Authentication: [{}],
+  SystemSettings: [{ defaultHostname: 'localhost' }],
+};
+
+test('settings stop on a missing or unsafe value', () => {
+  assert.deepEqual(readSettings(env).problems, []);
+  const missing = readSettings({ ...env, SESAME_OIDC_ISSUER: '', SESAME_MAIL_INTERNAL_SECRET: 'short' }).problems;
+  assert.ok(missing.includes('SESAME_OIDC_ISSUER is not set'));
+  assert.ok(missing.some((problem) => problem.includes('at least 32 characters')));
+  const plain = readSettings({ ...env, SESAME_MAIL_DIRECTORY_URL: 'http://api.example.test' }).problems;
+  assert.ok(plain.includes('SESAME_MAIL_DIRECTORY_URL must use https'));
+  const loopback = readSettings({ ...env, SESAME_MAIL_DIRECTORY_URL: 'http://127.0.0.1:8787' }).problems;
+  assert.deepEqual(loopback, []);
+  const credentials = readSettings({ ...env, SESAME_MAIL_ORIGIN: 'https://user:pass@mail.example.test' }).problems;
+  assert.ok(credentials.some((problem) => problem.startsWith('SESAME_MAIL_ORIGIN must not carry')));
+  const chatty = readSettings({ ...env, SESAME_MAIL_LOG_LEVEL: 'debug' }).problems;
+  assert.ok(chatty.includes('SESAME_MAIL_LOG_LEVEL must be error, warn or info'));
+  const domain = readSettings({ ...env, SESAME_MAIL_PRIMARY_DOMAIN: 'not a domain' }).problems;
+  assert.ok(domain.includes('not a domain is not a domain name'));
+});
+
+test('the engine checks mail through the account server and allows only the Mail origin', () => {
+  const { settings } = readSettings(env);
+  const desired = desiredObjects(settings);
+  assert.equal(desired.hook.url, 'https://api.example.test/v1/internal/mail/mta-hook');
+  assert.equal(desired.hook.httpHeaders['X-Sesame-Mail-Secret'], env.SESAME_MAIL_INTERNAL_SECRET);
+  assert.equal(desired.hook.httpHeaders['X-Sesame-Omit-Body'], 'true');
+  assert.equal(desired.hook.tempFailOnError, true);
+  assert.deepEqual(desired.hook.stages, { mail: true, rcpt: true, data: true });
+  assert.equal(desired.http.usePermissiveCors, false);
+  assert.equal(desired.http.responseHeaders['Access-Control-Allow-Origin'], 'https://mail-app.example.test');
+  assert.equal(desired.directory.issuerUrl, 'https://api.example.test');
+  assert.deepEqual(desired.directory.acceptedAudiences, { 'sesame-mail': true });
+  assert.equal(desired.directory.skipAudienceValidation, false);
+  assert.equal(desired.directory.unscopedTokens, 'interoperable');
+  assert.deepEqual(desired.asn, { '@type': 'Disabled' });
+  assert.equal(desired.tracer.rotate, 'daily');
+  assert.equal(desired.tracer.path, '/var/log/sesame-mail');
+  assert.deepEqual(
+    desired.listeners.map((listener) => listener.name),
+    ['smtp', 'submissions', 'submission', 'imaps', 'https'],
+  );
+  const moved = desiredObjects(readSettings({ ...env, SESAME_MAIL_SMTP_PORT: '2525', SESAME_MAIL_LISTEN_ADDRESS: '127.0.0.1' }).settings);
+  assert.deepEqual(moved.listeners.find((listener) => listener.name === 'smtp').bind, { '127.0.0.1:25': true });
+  assert.deepEqual(desired.domains.map((domain) => domain.name), ['example.test', 'alias.example.test']);
+  assert.ok(desired.domains.every((domain) => domain.dkimManagement['@type'] === 'Automatic'));
+});
+
+test('a fresh engine keeps ASN downloads off after its first normal start', async () => {
+  const engine = fakeEngine({ Application: upstreamDefaults.Application });
+  const { settings } = readSettings(env);
+  const client = new RegistryClient({ ...settings, fetchImpl: engine.fetchImpl });
+  await provision(client, settings, () => {});
+  engine.firstNormalStart();
+  assert.deepEqual(engine.list('Asn'), [{ '@type': 'Disabled' }]);
+});
+
+test('setup replaces the upstream defaults and a second run changes nothing', async () => {
+  const engine = fakeEngine(upstreamDefaults);
+  const { settings } = readSettings(env);
+  const client = new RegistryClient({ ...settings, fetchImpl: engine.fetchImpl });
+  await provision(client, settings, () => {});
+
+  assert.deepEqual(
+    engine.list('NetworkListener').map((listener) => listener.name).sort(),
+    ['https', 'imaps', 'smtp', 'submission', 'submissions'],
+  );
+  assert.ok(engine.list('Application').every((application) => application.enable === false));
+  assert.deepEqual(engine.list('Asn'), [{ '@type': 'Disabled' }]);
+  assert.equal(engine.list('Directory').length, 1);
+  const [authentication] = engine.list('Authentication');
+  assert.equal(authentication.directoryId, [...engine.store.get('Directory').keys()][0]);
+  assert.equal(engine.list('MtaHook').length, 1);
+  assert.equal(engine.list('Domain').length, 2);
+  const [system] = engine.list('SystemSettings');
+  assert.equal(system.defaultHostname, 'mail.example.test');
+  assert.equal(system.defaultDomainId, [...engine.store.get('Domain').keys()][0]);
+
+  const snapshot = JSON.stringify([...engine.store].map(([type, objects]) => [type, [...objects]]));
+  const creates = engine.calls.filter(([method, args]) => method.endsWith('/set') && args.create).length;
+  await provision(client, settings, () => {});
+  const after = JSON.stringify([...engine.store].map(([type, objects]) => [type, [...objects]]));
+  assert.equal(after, snapshot);
+  assert.equal(engine.calls.filter(([method, args]) => method.endsWith('/set') && args.create).length, creates);
+});
+
+test('a relay host replaces direct MX delivery and a stale hook is removed', async () => {
+  const engine = fakeEngine({
+    ...upstreamDefaults,
+    MtaHook: [{ url: 'https://old.example.test/hook' }],
+  });
+  const { settings } = readSettings({ ...env, SESAME_SMTP_RELAY_HOST: 'relay.example.test' });
+  const client = new RegistryClient({ ...settings, fetchImpl: engine.fetchImpl });
+  await provision(client, settings, () => {});
+  const mx = engine.list('MtaRoute').find((route) => route.name === 'mx');
+  assert.equal(mx['@type'], 'Relay');
+  assert.equal(mx.host, 'relay.example.test');
+  assert.equal(mx.port, 587);
+  assert.deepEqual(engine.list('MtaHook').map((hook) => hook.url), ['https://api.example.test/v1/internal/mail/mta-hook']);
+});
+
+test('a refused change stops setup with the engine reason', async () => {
+  const engine = fakeEngine(upstreamDefaults);
+  const fetchImpl = async (url, init) => {
+    if (init?.body?.includes('x:Domain/set')) {
+      return Response.json({
+        methodResponses: [['x:Domain/set', { notCreated: { new: { type: 'invalidProperties', description: 'name' } } }, '0']],
+      });
+    }
+    return engine.fetchImpl(url, init);
+  };
+  const { settings } = readSettings(env);
+  await assert.rejects(
+    provision(new RegistryClient({ ...settings, fetchImpl }), settings, () => {}),
+    /x:Domain\/set was refused\. new: invalidProperties name/,
+  );
+});

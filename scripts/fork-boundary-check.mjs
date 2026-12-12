@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
@@ -10,8 +10,10 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const baseCommit = 'a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e'
 
 const allowedPrefixes = [
+  '.github/workflows/',
   'crates/directory/src/backend/sesame/',
   'deploy/compose/',
+  'tests/sesame/',
   'scripts/fork-boundary-check.mjs',
   'resources/html-templates/',
 ]
@@ -48,7 +50,7 @@ function changedFiles() {
   return [...new Set([...tracked, ...untracked])].sort()
 }
 
-test('fork diff stays strictly inside the five approved touchpoints', () => {
+test('fork diff stays strictly inside the approved touchpoints', () => {
   const files = changedFiles()
   const disallowed = files.filter((file) => !isAllowedPath(file))
   assert.deepEqual(disallowed, [], `Unexpected edits outside fork boundary: ${disallowed.join(', ')}`)
@@ -105,4 +107,136 @@ test('built-in AGPLv3 HTML templates carry Sesame Mail branding and matching 12-
   assert.match(loginGz, new RegExp(`/ui-${hash}\\.js`))
   assert.match(rsvpGz, new RegExp(`\\.\\./ui-${hash}\\.css`))
   assert.match(rsvpGz, new RegExp(`\\.\\./ui-${hash}\\.js`))
+})
+
+function workflowFiles() {
+  const dir = join(root, '.github', 'workflows')
+  return readdirSync(dir).map((name) => ({ name, text: readFileSync(join(dir, name), 'utf8') }))
+}
+
+function featureLists(text) {
+  const lists = []
+  for (const match of text.matchAll(/(?:--features|(?<=\s)-F)(?:\s+|=)("([^"]*)"|'([^']*)'|(\S+))/g)) {
+    lists.push((match[2] ?? match[3] ?? match[4]).split(/[\s,]+/).filter(Boolean))
+  }
+  for (const match of text.matchAll(/--all-features\b/g)) lists.push(['--all-features', match[0]])
+  return lists
+}
+
+export function featureProblems(source, text) {
+  const problems = []
+  for (const list of featureLists(text)) {
+    for (const forbidden of ['enterprise', 'exchange', '--all-features']) {
+      if (list.includes(forbidden)) problems.push(`${source} enables ${forbidden}: ${list.join(' ')}`)
+    }
+  }
+  return problems
+}
+
+export function cargoProblems(source, text) {
+  const problems = []
+  for (const line of text.split('\n')) {
+    if (/\bcargo\s+(?:\+\S+\s+)?(build|test|check|clippy|run|nextest|chef\s+cook)\b/.test(line) && !line.includes('--no-default-features')) {
+      problems.push(`${source} runs cargo without --no-default-features: ${line.trim()}`)
+    }
+  }
+  return problems
+}
+
+export function composeServices(text) {
+  const lines = text.split('\n')
+  const start = lines.findIndex((line) => line === 'services:')
+  const services = new Map()
+  let current
+  for (const line of lines.slice(start + 1)) {
+    if (/^\s*#/.test(line)) continue
+    if (/^\S/.test(line)) break
+    const name = /^  ([A-Za-z0-9_-]+):\s*$/.exec(line)
+    if (name) {
+      current = name[1]
+      services.set(current, [])
+    } else if (current) {
+      services.get(current).push(line)
+    }
+  }
+  return new Map([...services].map(([name, body]) => [name, body.join('\n')]))
+}
+
+export function composeProblems(text) {
+  const problems = []
+  const services = composeServices(text)
+  if (services.size === 0) problems.push('compose.yaml declares no services')
+  for (const [name, body] of services) {
+    if (!/^    mem_limit:\s*\S+/m.test(body)) problems.push(`${name} has no mem_limit`)
+    if (!/^    pids_limit:\s*\d+/m.test(body)) problems.push(`${name} has no pids_limit`)
+    const image = /^    image:\s*(\S+)/m.exec(body)?.[1]
+    if (image && !image.startsWith('${') && !/@sha256:[0-9a-f]{64}$/.test(image)) {
+      problems.push(`${name} image is not pinned by digest: ${image}`)
+    }
+  }
+  for (const [name, body] of services) {
+    if (/^    entrypoint:/m.test(body) && /^    <<: \*engine-image/m.test(body) && !/^      disable: true/m.test(body)) {
+      problems.push(`${name} replaces the engine command but keeps the engine healthcheck`)
+    }
+  }
+  const postgres = services.get('postgres') ?? ''
+  if (!/image:\s*postgres:18[^@\s]*@sha256:[0-9a-f]{64}/.test(postgres)) problems.push('postgres is not Postgres 18 pinned by digest')
+  const engine = services.get('mail-engine') ?? ''
+  if (!/^      SESAME_MTA_HOOK_OMIT_BODY:\s*"?true"?\s*$/m.test(engine)) problems.push('mail-engine lost the hook body floor')
+  const retention = services.get('mail-log-retention') ?? ''
+  if (!/^    entrypoint: \["\/bin\/sh", "-c", "while true; do find \/var\/log\/sesame-mail -type f -mtime \+\$\{SESAME_MAIL_LOG_DAYS:-90\} -delete; sleep 3600; done"\]\s*$/m.test(retention)) {
+    problems.push('mail-log-retention no longer deletes engine logs after SESAME_MAIL_LOG_DAYS, 90 by default')
+  }
+  if (/STALWART_RECOVERY_ADMIN/.test(engine)) problems.push('mail-engine carries an administrator credential')
+  if (!/\.\/config\.json:\/etc\/stalwart\/config\.json:ro/.test(engine)) problems.push('mail-engine does not mount config.json read-only')
+  return problems
+}
+
+test('the only workflow is the Sesame one and it never builds enterprise or exchange code', () => {
+  const workflows = workflowFiles()
+  assert.deepEqual(workflows.map(({ name }) => name), ['sesame-ci.yml'])
+  const problems = [
+    ...featureProblems('Dockerfile', readFileSync(join(root, 'Dockerfile'), 'utf8')),
+    ...workflows.flatMap(({ name, text }) => [...featureProblems(name, text), ...cargoProblems(name, text)]),
+  ]
+  assert.deepEqual(problems, [])
+})
+
+test('every compose service has memory and process limits, pinned images and the hook body floor', () => {
+  const compose = readFileSync(join(root, 'deploy', 'compose', 'compose.yaml'), 'utf8')
+  assert.deepEqual(composeProblems(compose), [])
+})
+
+test('the boundary checks catch the changes they exist to stop', () => {
+  assert.equal(featureProblems('w', 'cargo build --no-default-features --features "postgres enterprise"').length, 1)
+  assert.equal(featureProblems('w', 'cargo test --no-default-features --features=sqlite,exchange').length, 1)
+  assert.equal(featureProblems('w', 'cargo test --all-features').length, 1)
+  assert.deepEqual(featureProblems('w', 'cargo test --no-default-features --features "sqlite postgres"'), [])
+  assert.equal(cargoProblems('w', '      - run: cargo test -p smtp').length, 1)
+  assert.deepEqual(cargoProblems('w', '      - run: cargo test -p smtp --no-default-features'), [])
+  assert.equal(cargoProblems('w', '      - run: cargo +stable clippy -p smtp').length, 1)
+  assert.equal(featureProblems('w', 'cargo test --no-default-features -F postgres,enterprise').length, 1)
+
+  const compose = readFileSync(join(root, 'deploy', 'compose', 'compose.yaml'), 'utf8')
+  const unpinned = compose.replace(/(image: postgres:18-alpine)@sha256:[0-9a-f]{64}/, '$1')
+  assert.ok(composeProblems(unpinned).includes('postgres is not Postgres 18 pinned by digest'))
+  const unlimited = compose.replace(/\n    mem_limit: 2g/, '')
+  assert.ok(composeProblems(unlimited).includes('mail-engine has no mem_limit'))
+  const noPids = compose.replace(/(mail-log-retention:[\s\S]*?)\n    pids_limit: \d+/, '$1')
+  assert.ok(composeProblems(noPids).includes('mail-log-retention has no pids_limit'))
+  const fullBody = compose.replace(/SESAME_MTA_HOOK_OMIT_BODY: "true"/, 'SESAME_MTA_HOOK_OMIT_BODY: "false"')
+  assert.ok(composeProblems(fullBody).includes('mail-engine lost the hook body floor'))
+  const commentedFloor = compose.replace(/      SESAME_MTA_HOOK_OMIT_BODY: "true"/, '      # SESAME_MTA_HOOK_OMIT_BODY: "true"')
+  assert.ok(composeProblems(commentedFloor).includes('mail-engine lost the hook body floor'))
+  const renamedFloor = compose.replace(/      SESAME_MTA_HOOK_OMIT_BODY: "true"/, '      OLD_SESAME_MTA_HOOK_OMIT_BODY: "true"')
+  assert.ok(composeProblems(renamedFloor).includes('mail-engine lost the hook body floor'))
+  const hiddenService = compose.replace(/\n  mail-setup:/, '\n# setup\n  mail-setup:').replace(/(  mail-provision:[\s\S]*?)\n    mem_limit: \S+/, '$1')
+  assert.ok(composeProblems(hiddenService).includes('mail-provision has no mem_limit'))
+  for (const retention of [compose.replace(':-90}', ':-3650}'), compose.replace(' -delete;', ';')]) {
+    assert.ok(composeProblems(retention).includes('mail-log-retention no longer deletes engine logs after SESAME_MAIL_LOG_DAYS, 90 by default'))
+  }
+  const inherited = compose.replace(/\n    healthcheck:\n      disable: true/, '')
+  assert.ok(composeProblems(inherited).includes('mail-log-retention replaces the engine command but keeps the engine healthcheck'))
+  const admin = compose.replace(/(  mail-engine:\n)/, '$1    environment:\n      STALWART_RECOVERY_ADMIN: admin:x\n')
+  assert.ok(composeProblems(admin).includes('mail-engine carries an administrator credential'))
 })

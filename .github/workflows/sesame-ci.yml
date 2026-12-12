@@ -1,0 +1,88 @@
+name: Sesame Mail engine CI
+
+on:
+  pull_request:
+  push:
+    branches: [sesame-mail-v1]
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+
+jobs:
+  boundary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+
+      - run: node --test scripts/fork-boundary-check.mjs deploy/compose/provision.test.mjs deploy/compose/apply-config.test.mjs
+      - run: node --check tests/sesame/journey.mjs && node --check tests/sesame/first-run.mjs
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - run: rustup show active-toolchain
+
+      - run: cargo test --locked -p directory --no-default-features --features "sqlite postgres" sesame
+
+      - run: cargo test --locked -p smtp --no-default-features omit_body
+
+  first-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    needs: [boundary]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: usesesame/sesame-server
+          ref: main
+          path: .ci/sesame-server
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .ci/sesame-server/go.mod
+          cache-dependency-path: .ci/sesame-server/go.sum
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: sesame-mail-engine:ci
+          cache-from: type=gha,scope=engine
+          cache-to: type=gha,scope=engine,mode=max
+
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gnupg
+
+      - run: node tests/sesame/first-run.mjs
+        env:
+          SESAME_MAIL_ENGINE_IMAGE: sesame-mail-engine:ci
+          SESAME_SERVER_DIR: ${{ github.workspace }}/.ci/sesame-server

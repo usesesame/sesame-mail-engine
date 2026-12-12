@@ -173,6 +173,15 @@ async fn verify_app_password_http(
     }
 }
 
+pub(crate) fn bounded_token_expiry(
+    expires_at: Option<u64>,
+    now: u64,
+    cache_ttl: std::time::Duration,
+) -> Option<u64> {
+    let ceiling = now.saturating_add(cache_ttl.as_secs().max(1));
+    Some(expires_at.map_or(ceiling, |expires_at| expires_at.min(ceiling)))
+}
+
 pub(crate) fn build_subject_url(base_url: &str, subject: &str) -> Result<reqwest::Url, String> {
     let trimmed = subject.trim();
     if trimmed.is_empty() || trimmed.len() > 255 || trimmed == "." || trimmed == ".." {
@@ -324,6 +333,8 @@ impl SesameDirectory {
             })?;
         let authoritative = lookup_subject_http(&self.client, &self.config, subject).await?;
         verified.account = authoritative;
+        verified.expires_at =
+            bounded_token_expiry(verified.expires_at, store::write::now(), self.config.cache_ttl);
         Ok(verified)
     }
 

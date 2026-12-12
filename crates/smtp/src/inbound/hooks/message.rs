@@ -323,7 +323,12 @@ pub(crate) fn build_hook_message<'x>(
 ) -> Message<'x> {
     if omit_body {
         Message {
-            headers: Vec::new(),
+            headers: message
+                .headers()
+                .iter()
+                .filter(|(name, _)| is_sender_header(name))
+                .map(|(k, v)| (String::from_utf8_lossy(k.trim_ascii()), String::from_utf8_lossy(v)))
+                .collect(),
             server_headers: Vec::new(),
             contents: Cow::Borrowed(""),
             size: message.raw_message().len(),
@@ -340,6 +345,11 @@ pub(crate) fn build_hook_message<'x>(
             size: message.raw_message().len(),
         }
     }
+}
+
+fn is_sender_header(name: &[u8]) -> bool {
+    let name = name.trim_ascii();
+    name.eq_ignore_ascii_case(b"from") || name.eq_ignore_ascii_case(b"sender")
 }
 
 fn flatten_parameters(parameters: AHashMap<String, Option<String>>) -> String {
@@ -372,7 +382,9 @@ mod tests {
         let omitted = build_hook_message(&parsed, true);
         let serialized = serde_json::to_string(&omitted).expect("serialize omitted message");
         assert_eq!(omitted.size, raw.len());
-        assert!(omitted.headers.is_empty());
+        assert_eq!(omitted.headers.len(), 1);
+        assert_eq!(omitted.headers[0].0, "From");
+        assert!(omitted.headers[0].1.contains("sender@example.test"));
         assert!(omitted.contents.is_empty());
         assert!(!serialized.contains("Top secret email body"));
         assert!(!serialized.contains("Secret Subject"));
@@ -381,6 +393,28 @@ mod tests {
         assert_eq!(full.size, raw.len());
         assert!(!full.headers.is_empty());
         assert!(full.contents.contains("Top secret email body"));
+    }
+
+    #[test]
+    fn omit_body_keeps_every_sender_header_and_nothing_else() {
+        let raw = b"Subject: Quarterly numbers\r\nfrom: \"Ada\" <ada@example.test>\r\nTo: grace@example.test\r\nSENDER: assistant@example.test\r\nReply-To: other@example.test\r\nFrom: second@example.test\r\nFrom : spaced@example.test\r\n\r\nBody\r\n";
+        let parsed = AuthenticatedMessage::parse(raw).expect("parse test email");
+        let omitted = build_hook_message(&parsed, true);
+        let names: Vec<String> = omitted
+            .headers
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        assert_eq!(names, vec!["from", "sender", "from", "from"]);
+        let serialized = serde_json::to_string(&omitted).expect("serialize omitted message");
+        assert!(serialized.contains("ada@example.test"));
+        assert!(serialized.contains("assistant@example.test"));
+        assert!(serialized.contains("second@example.test"));
+        assert!(serialized.contains("spaced@example.test"));
+        assert!(!serialized.contains("Quarterly numbers"));
+        assert!(!serialized.contains("grace@example.test"));
+        assert!(!serialized.contains("other@example.test"));
+        assert!(!serialized.contains("Body"));
     }
 
     #[test]

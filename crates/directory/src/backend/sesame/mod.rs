@@ -43,7 +43,7 @@ pub struct SesameDirectory {
 mod tests {
     use super::{
         SesameConfig,
-        lookup::{SesameHttpClient, build_subject_url, parse_directory_record},
+        lookup::{SesameHttpClient, bounded_token_expiry, build_subject_url, parse_directory_record},
     };
     use crate::{Credentials, Recipient};
     use std::time::Duration;
@@ -96,6 +96,15 @@ mod tests {
         let ok_https = SesameConfig::validate("https://account.example.invalid", secret, 15).unwrap();
         assert_eq!(ok_https.base_url, "https://account.example.invalid");
         assert_eq!(ok_https.cache_ttl, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn verified_tokens_are_trusted_no_longer_than_the_directory_cache() {
+        let ttl = Duration::from_secs(10);
+        assert_eq!(bounded_token_expiry(Some(1_000_900), 1_000_000, ttl), Some(1_000_010));
+        assert_eq!(bounded_token_expiry(Some(1_000_004), 1_000_000, ttl), Some(1_000_004));
+        assert_eq!(bounded_token_expiry(None, 1_000_000, ttl), Some(1_000_010));
+        assert_eq!(bounded_token_expiry(Some(1_000_900), 1_000_000, Duration::ZERO), Some(1_000_001));
     }
 
     #[test]
