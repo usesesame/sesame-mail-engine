@@ -20,7 +20,19 @@ Summary of modifications by Sesame Contributors:
   crates/smtp/src/inbound/hooks/
 - Applied Sesame Mail branding and trimmed AGPL-3.0-only Dockerfile build
 - Added automated fork-boundary verification script and Postgres 18 deploy bundle
+- Ships a pinned copy of the upstream spam filter rules in the image
+- Adds no upstream web admin application by default, so a first start fetches
+  no web admin bundle from GitHub (crates/common/src/manager/defaults.rs)
 
 Full AGPL-3.0-only license text is preserved in LICENSES/AGPL-3.0-only.txt.
 Corresponding source code for deployed binaries is published in full in
 accordance with AGPL-3.0-only Section 13.
+
+Spam filter rules
+
+resources/spam-filter/spam-filter-rules.json.gz is release v3.0.5 of
+https://github.com/stalwartlabs/spam-filter, copied unchanged, with SHA-256
+206c77a5092ea887d27dee286d9c32029ef128594fe84e342e9b197644b03032.
+Copyright (C) 2024, Stalwart Labs LLC. The rules are licensed under either
+the Apache License 2.0 in resources/spam-filter/LICENSE-APACHE or the MIT
+license in resources/spam-filter/LICENSE-MIT, at your option.

@@ -34,6 +34,8 @@ RUN export DEBIAN_FRONTEND=noninteractive && \
     mkdir -p /etc/stalwart /var/lib/stalwart /var/log/sesame-mail && \
     chown stalwart:stalwart /etc/stalwart /var/lib/stalwart /var/log/sesame-mail
 COPY --from=builder --chmod=0755 /output/stalwart /usr/local/bin/stalwart
+COPY resources/spam-filter/ /usr/share/sesame-mail/spam-filter/
+RUN echo "206c77a5092ea887d27dee286d9c32029ef128594fe84e342e9b197644b03032  /usr/share/sesame-mail/spam-filter/spam-filter-rules.json.gz" | sha256sum -c -
 RUN setcap 'cap_net_bind_service=+ep' /usr/local/bin/stalwart
 USER stalwart
 WORKDIR /var/lib/stalwart

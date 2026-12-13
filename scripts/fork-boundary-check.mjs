@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -16,6 +17,7 @@ const allowedPrefixes = [
   'tests/sesame/',
   'scripts/fork-boundary-check.mjs',
   'resources/html-templates/',
+  'resources/spam-filter/',
 ]
 
 const allowedExactFiles = new Set([
@@ -24,6 +26,7 @@ const allowedExactFiles = new Set([
   'NOTICE',
   'crates/common/src/lib.rs',
   'crates/common/src/cache/directory.rs',
+  'crates/common/src/manager/defaults.rs',
   'crates/directory/src/lib.rs',
   'crates/directory/src/backend/mod.rs',
   'crates/directory/src/backend/oidc/lookup.rs',
@@ -107,6 +110,62 @@ test('built-in AGPLv3 HTML templates carry Sesame Mail branding and matching 12-
   assert.match(loginGz, new RegExp(`/ui-${hash}\\.js`))
   assert.match(rsvpGz, new RegExp(`\\.\\./ui-${hash}\\.css`))
   assert.match(rsvpGz, new RegExp(`\\.\\./ui-${hash}\\.js`))
+})
+
+export const spamRulesSha256 = '206c77a5092ea887d27dee286d9c32029ef128594fe84e342e9b197644b03032'
+const spamRulesImagePath = '/usr/share/sesame-mail/spam-filter/spam-filter-rules.json.gz'
+
+export function spamRulesProblems({ dockerfile, rules, provision }) {
+  const problems = []
+  if (createHash('sha256').update(rules).digest('hex') !== spamRulesSha256) {
+    problems.push('resources/spam-filter/spam-filter-rules.json.gz is not the pinned release')
+  }
+  const runtime = dockerfile.slice(dockerfile.lastIndexOf('\nFROM '))
+  if (!/^COPY resources\/spam-filter\/ \/usr\/share\/sesame-mail\/spam-filter\/$/m.test(runtime)) {
+    problems.push('the engine image does not copy the pinned spam rules')
+  }
+  const check = `RUN echo "${spamRulesSha256}  ${spamRulesImagePath}" | sha256sum -c -`
+  if (!runtime.split('\n').includes(check)) problems.push('the image build does not check the spam rules hash')
+  if (!provision.includes(`'file://${spamRulesImagePath}'`)) problems.push('setup does not point the rules URL at the copy in the image')
+  if (/spamFilterRulesUrl:\s*['"]https?:/.test(provision)) problems.push('setup downloads the spam rules')
+  return problems
+}
+
+function spamRulesSources() {
+  return {
+    dockerfile: readFileSync(join(root, 'Dockerfile'), 'utf8'),
+    rules: readFileSync(join(root, 'resources', 'spam-filter', 'spam-filter-rules.json.gz')),
+    provision: readFileSync(join(root, 'deploy', 'compose', 'provision.mjs'), 'utf8'),
+  }
+}
+
+test('the image ships the pinned spam rules, checks their hash and setup reads them from disk', () => {
+  assert.deepEqual(spamRulesProblems(spamRulesSources()), [])
+  const rules = gunzipSync(spamRulesSources().rules).toString('utf8')
+  const parsed = JSON.parse(rules)
+  assert.equal(parsed.SpamRule.length, 68)
+  assert.equal(parsed.HttpLookup.length, 4)
+})
+
+test('the spam rules check catches a changed file, a missing hash check and a download URL', () => {
+  const sources = spamRulesSources()
+  const changed = Buffer.concat([sources.rules, Buffer.from([0])])
+  assert.ok(spamRulesProblems({ ...sources, rules: changed }).includes('resources/spam-filter/spam-filter-rules.json.gz is not the pinned release'))
+  const unchecked = sources.dockerfile.replace(/\nRUN echo "[0-9a-f]{64}  \S+" \| sha256sum -c -/, '')
+  assert.ok(spamRulesProblems({ ...sources, dockerfile: unchecked }).includes('the image build does not check the spam rules hash'))
+  const otherHash = sources.dockerfile.replace(spamRulesSha256, '0'.repeat(64))
+  assert.ok(spamRulesProblems({ ...sources, dockerfile: otherHash }).includes('the image build does not check the spam rules hash'))
+  const builderOnly = sources.dockerfile.replace(/\nCOPY resources\/spam-filter\/ \S+/, '').replace('FROM --platform=$BUILDPLATFORM chef AS planner', 'FROM --platform=$BUILDPLATFORM chef AS planner\nCOPY resources/spam-filter/ /usr/share/sesame-mail/spam-filter/')
+  assert.ok(spamRulesProblems({ ...sources, dockerfile: builderOnly }).includes('the engine image does not copy the pinned spam rules'))
+  const remote = sources.provision.replace(/'file:\/\/\/usr\/share\/sesame-mail\/spam-filter\/spam-filter-rules\.json\.gz'/, "'https://github.com/stalwartlabs/spam-filter/releases/latest/download/spam-filter-rules.json.gz'")
+  assert.ok(spamRulesProblems({ ...sources, provision: remote }).includes('setup does not point the rules URL at the copy in the image'))
+  const inline = `${sources.provision}\nconst spam = { spamFilterRulesUrl: 'https://example.test/rules.json.gz' }`
+  assert.ok(spamRulesProblems({ ...sources, provision: inline }).includes('setup downloads the spam rules'))
+})
+
+test('the engine adds no web admin that it would download at first start', () => {
+  const defaults = readFileSync(join(root, 'crates', 'common', 'src', 'manager', 'defaults.rs'), 'utf8')
+  assert.doesNotMatch(defaults, /ObjectType::Application|webui\.zip/)
 })
 
 function workflowFiles() {

@@ -32,7 +32,7 @@ assert.ok(process.env.SESAME_SERVER_DIR, 'SESAME_SERVER_DIR must name a sesame-s
 const project = 'sesame-mail-first-run-test'
 const serverDatabase = `${project}-server-db`
 const postgresImage = 'postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58'
-const ports = { serverDatabase: 55472, api: 58787, catcher: 2527 }
+const ports = { serverDatabase: 55472, api: 58787, catcher: 2527, proxy: 55431 }
 const domain = 'mail.example.test'
 const origins = {
   api: `http://localhost:${ports.api}`,
@@ -43,13 +43,17 @@ const origins = {
 }
 const work = mkdtempSync(join(tmpdir(), 'sesame-mail-first-run-'))
 const caught = []
+const proxied = []
+const lookupHosts = ['openphish.com:443', 'data.phishtank.com:443', 'disposable.github.io:443', 'gist.githubusercontent.com:443']
 const cleanups = []
+let currentStep = 'starting'
 
 function secret(bytes = 32, encoding = 'base64url') {
   return randomBytes(bytes).toString(encoding)
 }
 
 function step(label) {
+  currentStep = label
   console.log(`first run: ${label}`)
 }
 
@@ -57,6 +61,14 @@ function run(command, args, options = {}) {
   const result = spawnSync(command, args, { encoding: 'utf8', ...options })
   assert.equal(result.status, 0, `${command} ${args.join(' ')} exited ${result.status}\n${result.stdout}\n${result.stderr}`)
   return result.stdout
+}
+
+function runWhileServing(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, options)
+    child.on('error', reject)
+    child.on('exit', (status) => (status === 0 ? resolve() : reject(new Error(`${command} ${args.join(' ')} exited ${status}`))))
+  })
 }
 
 async function until(label, seconds, probe) {
@@ -145,6 +157,60 @@ async function smtpConversation(port, lines) {
   }
   socket.end()
   return replies
+}
+
+function startProxy() {
+  const server = net.createServer((socket) => {
+    let head = ''
+    socket.on('error', () => {})
+    socket.on('data', (chunk) => {
+      head += chunk.toString('latin1')
+      const end = head.indexOf('\r\n')
+      if (end < 0 && head.length < 4096) return
+      const [method, target] = head.slice(0, end < 0 ? 4096 : end).split(' ')
+      proxied.push({ target: method === 'CONNECT' ? target : `${method} ${target}`, step: currentStep, at: new Date().toISOString() })
+      socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+    })
+  })
+  server.listen(ports.proxy, '127.0.0.1')
+  cleanups.push(() => server.close())
+}
+
+function unexpectedRequests() {
+  return proxied.filter((request) => !lookupHosts.includes(request.target))
+}
+
+const pinnedRuleCounts = [
+  ['SpamRule', 68],
+  ['SpamDnsblServer', 18],
+  ['SpamTag', 433],
+  ['SpamFileExtension', 132],
+  ['HttpLookup', 4],
+  ['MemoryLookupKey', 2084],
+]
+
+function spamRuleUpdates(log) {
+  return (log.match(/\(spam\.rules-updated\) details = (\[\[.*?\]\])/g) ?? []).map((line) => JSON.parse(/details = (\[\[.*?\]\])/.exec(line)[1]))
+}
+
+function assertPinnedRules(updates) {
+  assert.ok(updates.length > 0, 'the engine never finished loading the spam rules')
+  for (const details of updates) {
+    assert.deepEqual(
+      details.map(([type, added, updated, unchanged, failures]) => [type, added + updated + unchanged, failures]),
+      pinnedRuleCounts.map(([type, count]) => [type, count, 0]),
+    )
+  }
+  assert.deepEqual(unexpectedRequests(), [], 'the engine reached past the spam lookups')
+}
+
+async function checkSpamRules() {
+  step('loading the spam rules from the copy in the image')
+  const updates = await until('the spam rules update', 120, () => {
+    const found = spamRuleUpdates(engineFileLog())
+    return found.length > 0 && found
+  })
+  assertPinnedRules(updates)
 }
 
 function serverEnvironment() {
@@ -245,6 +311,7 @@ function engineEnvironment(secrets) {
     SESAME_MAIL_ORIGIN: origins.mail,
     SESAME_MAIL_SECRETS_DIR: secrets,
     SESAME_TEST_DIR: here,
+    SESAME_TEST_PROXY_PORT: String(ports.proxy),
     SESAME_MAIL_LOG_LEVEL: 'info',
     SESAME_MAIL_CACHE_TTL_SECS: '5',
     SESAME_SMTP_RELAY_HOST: '127.0.0.1',
@@ -261,7 +328,7 @@ function engineFileLog() {
   return spawnSync('sh', ['-c', 'cat "$0"/*/* 2>/dev/null', files], { encoding: 'utf8' }).stdout
 }
 
-function startEngine() {
+async function startEngine() {
   step('creating the engine certificate')
   const secrets = join(work, 'secrets')
   mkdirSync(secrets, { recursive: true })
@@ -282,7 +349,7 @@ function startEngine() {
   })
   for (const round of ['first', 'second']) {
     step(`applying the engine configuration, ${round} time`)
-    run(join(engineRoot, 'deploy/compose/apply-config.sh'), [], { env: environment, stdio: ['ignore', 'inherit', 'inherit'] })
+    await runWhileServing(join(engineRoot, 'deploy/compose/apply-config.sh'), [], { env: environment, stdio: ['ignore', 'inherit', 'inherit'] })
   }
 }
 
@@ -530,14 +597,17 @@ async function journey() {
   for (const [label, values] of Object.entries(mailContent)) {
     for (const value of values) assert.ok(!engineLog.includes(value), `the engine log holds ${label}`)
   }
+  assertPinnedRules(spamRuleUpdates(engineLog))
 }
 
 let failed = false
 try {
   startCatcher()
+  startProxy()
   stack.legal = legalVersions()
   stack.bin = await startServer()
-  startEngine()
+  await startEngine()
+  await checkSpamRules()
   await journey()
   step('passed')
 } catch (error) {

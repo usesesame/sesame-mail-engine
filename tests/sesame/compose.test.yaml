@@ -13,6 +13,9 @@ services:
     ports: !reset []
     environment:
       STALWART_HEALTHCHECK_URL: http://127.0.0.1:55488/healthz/live
+      HTTPS_PROXY: http://127.0.0.1:${SESAME_TEST_PROXY_PORT:?}
+      HTTP_PROXY: http://127.0.0.1:${SESAME_TEST_PROXY_PORT:?}
+      NO_PROXY: 127.0.0.1,localhost
     volumes: !override
       - ${SESAME_TEST_DIR:?}/config.test.json:/etc/stalwart/config.json:ro
       - ${SESAME_MAIL_SECRETS_DIR:?}:/run/secrets/sesame-mail:ro
@@ -24,6 +27,9 @@ services:
     environment:
       STALWART_RECOVERY_MODE_BIND: 127.0.0.1
       STALWART_RECOVERY_MODE_PORT: "55489"
+      HTTPS_PROXY: http://127.0.0.1:${SESAME_TEST_PROXY_PORT:?}
+      HTTP_PROXY: http://127.0.0.1:${SESAME_TEST_PROXY_PORT:?}
+      NO_PROXY: 127.0.0.1,localhost
     volumes: !override
       - ${SESAME_TEST_DIR:?}/config.test.json:/etc/stalwart/config.json:ro
       - ${SESAME_MAIL_SECRETS_DIR:?}:/run/secrets/sesame-mail:ro

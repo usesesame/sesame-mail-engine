@@ -2,6 +2,7 @@ const STALWART = 'urn:stalwart:jmap';
 const CORE = 'urn:ietf:params:jmap:core';
 const SECRETS = '/run/secrets/sesame-mail';
 const SINGLETON = 'singleton';
+export const SPAM_RULES_URL = 'file:///usr/share/sesame-mail/spam-filter/spam-filter-rules.json.gz';
 
 export function readSettings(env = process.env) {
   const problems = [];
@@ -196,6 +197,7 @@ export function desiredObjects(settings) {
     listeners,
     routes,
     asn: { '@type': 'Disabled' },
+    spam: { spamFilterRulesUrl: SPAM_RULES_URL },
     system: {
       defaultHostname: settings.hostname,
       proxyTrustedNetworks: set(settings.proxyNetworks),
@@ -272,6 +274,7 @@ export class RegistryClient {
 export async function provision(client, settings, log = console.log) {
   const desired = desiredObjects(settings);
   await client.connect();
+  await client.updateSingleton('SpamSettings', desired.spam);
 
   const domainIds = {};
   for (const domain of desired.domains) {
@@ -336,6 +339,8 @@ export async function provision(client, settings, log = console.log) {
     if (application.enable) await client.set('Application', { update: { [application.id]: { enable: false } } });
   }
   log('The engine downloads no web admin and no address lists.');
+  log('Spam rules load from the copy in the image.');
+
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { RegistryClient, desiredObjects, provision, readSettings } from './provision.mjs';
+import { RegistryClient, SPAM_RULES_URL, desiredObjects, provision, readSettings } from './provision.mjs';
 
 const env = {
   SESAME_MAIL_ADMIN_URL: 'http://mail-setup:8080',
@@ -14,7 +14,7 @@ const env = {
   SESAME_MAIL_INTERNAL_SECRET: 'fictional-internal-secret-0123456789abcdef',
 };
 
-const singletons = new Set(['SystemSettings', 'Authentication', 'Http', 'Asn']);
+const singletons = new Set(['SystemSettings', 'Authentication', 'Http', 'Asn', 'SpamSettings']);
 const immutableNames = new Set(['NetworkListener', 'MtaRoute']);
 const singletonDefaults = { Asn: { '@type': 'Disabled' } };
 
@@ -142,6 +142,35 @@ test('a fresh engine keeps ASN downloads off after its first normal start', asyn
   assert.deepEqual(engine.list('Asn'), [{ '@type': 'Disabled' }]);
 });
 
+test('a fresh engine reads the spam rules from the copy in the image', async () => {
+  const engine = fakeEngine();
+  const { settings } = readSettings(env);
+  await provision(new RegistryClient({ ...settings, fetchImpl: engine.fetchImpl }), settings, () => {});
+  assert.equal(SPAM_RULES_URL, 'file:///usr/share/sesame-mail/spam-filter/spam-filter-rules.json.gz');
+  assert.deepEqual(engine.list('SpamSettings'), [{ spamFilterRulesUrl: SPAM_RULES_URL }]);
+});
+
+test('setup moves the spam rules URL before any other change, so a setup that stops partway downloads nothing', async () => {
+  const engine = fakeEngine();
+  const { settings } = readSettings(env);
+  await provision(new RegistryClient({ ...settings, fetchImpl: engine.fetchImpl }), settings, () => {});
+  const firstSet = engine.calls.find(([method]) => method.endsWith('/set'));
+  assert.equal(firstSet[0], 'x:SpamSettings/set');
+});
+
+test('an engine that loaded rules from GitHub keeps them and moves to the copy in the image', async () => {
+  const rules = [{ name: 'FICTIONAL_RULE', enable: true }, { name: 'OTHER_FICTIONAL_RULE', enable: false }];
+  const engine = fakeEngine({
+    SpamSettings: [{ enable: true, scoreSpam: 5, spamFilterRulesUrl: 'https://github.com/stalwartlabs/spam-filter/releases/latest/download/spam-filter-rules.json.gz' }],
+    SpamRule: rules,
+  });
+  const { settings } = readSettings(env);
+  await provision(new RegistryClient({ ...settings, fetchImpl: engine.fetchImpl }), settings, () => {});
+  assert.deepEqual(engine.list('SpamSettings'), [{ enable: true, scoreSpam: 5, spamFilterRulesUrl: SPAM_RULES_URL }]);
+  assert.deepEqual(engine.list('SpamRule'), rules);
+  assert.ok(engine.calls.every(([method]) => !method.startsWith('x:SpamRule/')));
+});
+
 test('setup replaces the upstream defaults and a second run changes nothing', async () => {
   const engine = fakeEngine(upstreamDefaults);
   const { settings } = readSettings(env);
@@ -161,6 +190,7 @@ test('setup replaces the upstream defaults and a second run changes nothing', as
   assert.equal(engine.list('Domain').length, 2);
   const [system] = engine.list('SystemSettings');
   assert.equal(system.defaultHostname, 'mail.example.test');
+  assert.deepEqual(engine.list('SpamSettings'), [{ spamFilterRulesUrl: SPAM_RULES_URL }]);
   assert.equal(system.defaultDomainId, [...engine.store.get('Domain').keys()][0]);
 
   const snapshot = JSON.stringify([...engine.store].map(([type, objects]) => [type, [...objects]]));
