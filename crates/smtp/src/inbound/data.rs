@@ -886,7 +886,11 @@ impl<T: SessionStream> Session<T> {
 
         // Update size
         let original_message = raw_message.as_slice();
-        let raw_message = edited_message.as_deref().unwrap_or(raw_message.as_slice());
+        let stripped_message = super::auth_results::strip_claimed_auth_results(
+            edited_message.as_deref().unwrap_or(raw_message.as_slice()),
+            &[&self.hostname, &self.server.core.network.server_name],
+        );
+        let raw_message = stripped_message.as_ref();
         message.message.size = (raw_message.len() + headers.len()) as u64;
 
         // Queue message

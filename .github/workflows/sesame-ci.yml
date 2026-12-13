@@ -47,6 +47,8 @@ jobs:
 
       - run: cargo test --locked -p smtp --no-default-features omit_body
 
+      - run: cargo test --locked -p smtp --no-default-features auth_results
+
   first-run:
     runs-on: ubuntu-latest
     timeout-minutes: 240

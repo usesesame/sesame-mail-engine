@@ -34,6 +34,9 @@ const allowedExactFiles = new Set([
   'crates/directory/src/core/dispatch.rs',
   'crates/smtp/src/inbound/hooks/client.rs',
   'crates/smtp/src/inbound/hooks/message.rs',
+  'crates/smtp/src/inbound/auth_results.rs',
+  'crates/smtp/src/inbound/data.rs',
+  'crates/smtp/src/inbound/mod.rs',
 ])
 
 function isAllowedPath(path) {

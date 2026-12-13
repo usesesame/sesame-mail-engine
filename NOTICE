@@ -18,6 +18,8 @@ Summary of modifications by Sesame Contributors:
   storage quota, and OpenPGP public-key at-rest encryption synchronization
 - Added zero-body metadata-only MTA hook payload option in
   crates/smtp/src/inbound/hooks/
+- Removed sender-supplied Authentication-Results headers that name the
+  server's own host name before queueing, in crates/smtp/src/inbound/
 - Applied Sesame Mail branding and trimmed AGPL-3.0-only Dockerfile build
 - Added automated fork-boundary verification script and Postgres 18 deploy bundle
 - Ships a pinned copy of the upstream spam filter rules in the image

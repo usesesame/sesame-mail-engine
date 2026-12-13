@@ -8,6 +8,7 @@ use mail_auth::{DkimResult, DmarcResult, IprevResult, SpfResult, dmarc::Policy};
 use std::borrow::Cow;
 
 pub mod auth;
+pub mod auth_results;
 pub mod data;
 pub mod dkim;
 pub mod ehlo;

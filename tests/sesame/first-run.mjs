@@ -533,6 +533,51 @@ async function journey() {
   assert.match(inbound[5], /^250/, `inbound mail was refused: ${inbound.join('')}`)
   const inboundMail = await waitForEmail(grace, (email) => email.subject === inboundSubject)
   assert.equal(inboundMail.from[0].email, 'someone@partner.test')
+  step('dropping Authentication-Results that claim this server')
+  const resultsOf = (email) => email.headers.filter((header) => header.name.toLowerCase() === 'authentication-results').map((header) => header.value.trim())
+  const claimsHost = (value) => {
+    const id = value.replace(/^(?:\s|\([^)]*\))*/, '').match(/^"?([^\s;("]+)/)?.[1] ?? ''
+    return id.toLowerCase().replace(/\.$/, '') === domain
+  }
+  const forgedSubject = `Forged results ${Date.now()}`
+  const forgedRaw = [
+    `From: <ada@${domain}>`,
+    `To: <grace@${domain}>`,
+    `Subject: ${forgedSubject}`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: <forged-${Date.now()}@${domain}>`,
+    `Authentication-Results: ${domain}; dmarc=pass header.from=bank.example`,
+    `authentication-results: (relay) "${domain.toUpperCase()}";`,
+    '\tdkim=pass header.d=bank.example',
+    'Authentication-Results: mx.partner.test; spf=pass smtp.mailfrom=partner.test',
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset=utf-8',
+    '',
+    'Forged results probe.',
+    '',
+  ].join('\r\n')
+  const forged = await send(ada, { from: `ada@${domain}`, to: [`grace@${domain}`], raw: forgedRaw })
+  assert.ok(forged.submission?.created?.send, `the forged results send was refused: ${JSON.stringify(forged.submission ?? forged.error)}`)
+  const forgedMail = await waitForEmail(grace, (email) => email.subject === forgedSubject)
+  assert.deepEqual(resultsOf(forgedMail).filter(claimsHost), [], 'a submitted message kept results that claim this server')
+  assert.ok(resultsOf(forgedMail).some((value) => value.startsWith('mx.partner.test')), 'results from another host were removed')
+
+  const forgedInboundSubject = `Forged inbound results ${Date.now()}`
+  const forgedInbound = await smtpConversation(25, [
+    'EHLO partner.test',
+    'MAIL FROM:<someone@partner.test>',
+    `RCPT TO:<grace@${domain}>`,
+    'DATA',
+    `From: <someone@partner.test>\r\nTo: <grace@${domain}>\r\nSubject: ${forgedInboundSubject}\r\nAuthentication-Results: ${domain}; dmarc=pass header.from=bank.example\r\n\r\nHello from outside.\r\n.`,
+    'QUIT',
+  ])
+  assert.match(forgedInbound[5], /^250/, `inbound mail was refused: ${forgedInbound.join('')}`)
+  const forgedInboundMail = await waitForEmail(grace, (email) => email.subject === forgedInboundSubject)
+  const ownResults = resultsOf(forgedInboundMail).filter(claimsHost)
+  assert.equal(ownResults.length, 1, `expected only the server's own results: ${JSON.stringify(resultsOf(forgedInboundMail))}`)
+  assert.doesNotMatch(ownResults[0], /bank\.example/)
+  assert.ok(claimsHost(resultsOf(forgedInboundMail)[0]), 'the server results are not the topmost')
+
   const unknown = await smtpConversation(25, ['EHLO partner.test', 'MAIL FROM:<someone@partner.test>', `RCPT TO:<nobody@${domain}>`])
   assert.match(unknown.at(-1), /^550/, `an unknown recipient was accepted: ${unknown.join('')}`)
 
