@@ -238,6 +238,7 @@ function serverEnvironment() {
     SESAME_OIDC_SIGNING_KEY: secret(),
     SESAME_OIDC_SIGNING_KEY_ID: 'first-run-test',
     SESAME_OIDC_SUBJECT_PEPPER: secret(),
+    SESAME_NAME_PEPPER: secret(),
     SESAME_OIDC_CRYPTO_KEY: secret(),
     SESAME_OIDC_CLIENTS_JSON: JSON.stringify([
       { id: 'sesame-mail', redirectUris: [`${origins.mail}/callback`], postLogoutRedirectUris: [`${origins.mail}/`] },
