@@ -8,7 +8,9 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   browser,
+  chooseUsername,
   createAccount,
+  createUsernameAccount,
   createPgpKey,
   decryptWith,
   downloadBlob,
@@ -229,6 +231,7 @@ function serverEnvironment() {
     SESAME_ADMIN_ENCRYPTION_KEY: secret(32, 'hex'),
     SESAME_ADMIN_IP_PEPPER: secret(32, 'hex'),
     SESAME_SYNC_OWNER_PEPPER: secret(32, 'hex'),
+    SESAME_NAME_PEPPER: secret(32, 'hex'),
     SESAME_SMTP_ADDR: `127.0.0.1:${ports.catcher}`,
     SESAME_SMTP_FROM: 'Sesame <accounts@example.test>',
     SESAME_SMTP_ALLOW_INSECURE_LOCAL: 'true',
@@ -365,7 +368,7 @@ const stack = {
   legal: undefined,
   bin: undefined,
   invite(email) {
-    const output = run(join(stack.bin, 'adminctl'), ['invite', email], { env: apiEnvironment })
+    const output = run(join(stack.bin, 'adminctl'), email ? ['invite', email] : ['invite'], { env: apiEnvironment })
     return new URL(/https?:\/\/\S+/.exec(output)[0]).searchParams.get('invite')
   },
   async waitForServerMail(to, subject) {
@@ -398,19 +401,18 @@ async function journey() {
   const keys = join(work, 'keys')
   mkdirSync(keys, { recursive: true, mode: 0o700 })
   const people = {}
-  for (const [name, localPart] of [['ada', 'ada'], ['grace', 'grace']]) {
+  for (const name of ['ada', 'grace']) {
     step(`creating ${name} and signing in to Mail`)
-    const email = `${name}.first-run@example.test`
-    const account = await createAccount(stack, { email, password: `fictional first run password ${name}`, inviteCode: stack.invite(email) })
+    const account = await createUsernameAccount(stack, { username: name, password: `fictional first run password ${name}`, inviteCode: stack.invite() })
     const signed = await signInToMail(stack, account)
-    assert.equal(signed.grantedScope, 'openid email')
-    const mailbox = await mailApi(stack, signed, 'POST', '/v1/mail/mailbox', { localPart })
+    assert.equal(signed.grantedScope, 'openid email profile')
+    const mailbox = await mailApi(stack, signed, 'POST', '/v1/mail/mailbox', {})
     assert.equal(mailbox.status, 201, `mailbox for ${name} returned ${mailbox.status}: ${JSON.stringify(mailbox.body)}`)
-    const key = createPgpKey(keys, `${localPart}@${domain}`)
+    const key = createPgpKey(keys, `${name}@${domain}`)
     const published = await mailApi(stack, signed, 'PUT', '/v1/mail/pgp-key', { publicKey: key.publicKey })
     assert.ok(published.status < 300, `key for ${name} returned ${published.status}: ${JSON.stringify(published.body)}`)
     const opened = await jmapSession(stack, signed)
-    assert.equal(opened.jmap.username, `${localPart}@${domain}`)
+    assert.equal(opened.jmap.username, `${name}@${domain}`)
     assert.ok((await mailboxes(opened)).inbox, `${name} has no inbox`)
     people[name] = { ...opened, key }
   }
@@ -618,7 +620,11 @@ async function journey() {
   const carolMail = await signInToMail(stack, carol)
   const noMailbox = await fetch(`${stack.jmapUrl}/jmap/session`, { headers: { authorization: `Bearer ${carolMail.accessToken}` } })
   assert.notEqual(noMailbox.status, 200, 'the engine opened a session for an account with no mailbox')
-  assert.equal((await mailApi(stack, carolMail, 'POST', '/v1/mail/mailbox', { localPart: 'carol' })).status, 201)
+  const withoutName = await mailApi(stack, carolMail, 'POST', '/v1/mail/mailbox', {})
+  assert.equal(withoutName.status, 409, `mailbox without a username returned ${withoutName.status}`)
+  assert.equal(withoutName.body?.error?.code, 'username_required')
+  await chooseUsername(carol, 'carol')
+  assert.equal((await mailApi(stack, carolMail, 'POST', '/v1/mail/mailbox', {})).status, 201)
   const otherApp = await signInToMail({ ...stack, clientId: 'other-app', redirectUri: `${origins.other}/callback`, mailOrigin: origins.other }, carol)
   const wrongAudience = await fetch(`${stack.jmapUrl}/jmap/session`, { headers: { authorization: `Bearer ${otherApp.accessToken}` } })
   assert.equal(wrongAudience.status, 401, 'the engine accepted a token issued to another app')

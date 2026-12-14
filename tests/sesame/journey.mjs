@@ -115,7 +115,40 @@ export async function createAccount(stack, { email, password, inviteCode }) {
   return { email, password, session: signedIn }
 }
 
-export async function signInToMail(stack, account, { scope = 'openid email' } = {}) {
+export async function createUsernameAccount(stack, { username, password, inviteCode }) {
+  const session = browser(stack.apiOrigin, stack.webOrigin)
+  await session.protect()
+  const created = expect(
+    await session.call('POST', '/v1/auth/register', {
+      json: {
+        username,
+        password,
+        inviteCode,
+        termsAccepted: true,
+        termsVersion: stack.legal.terms,
+        privacyAcknowledged: true,
+        privacyVersion: stack.legal.privacy,
+        work: await proveWork(session, 'register'),
+      },
+    }),
+    201,
+    `registration of ${username}`,
+  )
+  assert.equal(created.user.username, username)
+  assert.equal(created.user.ready, true)
+  assert.equal(created.user.email, undefined)
+  assert.match(created.recoveryCode, /^[0-9A-Z]{5}(-[0-9A-Z]{5}){4}$/)
+  return { username, password, session }
+}
+
+export async function chooseUsername(account, username) {
+  expect(await account.session.call('POST', '/v1/account/reauthenticate', { json: { password: account.password } }), 204, `confirmation for ${username}`)
+  const chosen = expect(await account.session.call('POST', '/v1/account/username', { json: { username } }), 200, `username choice of ${username}`)
+  assert.equal(chosen.user.username, username)
+  return { ...account, username }
+}
+
+export async function signInToMail(stack, account, { scope = 'openid email profile' } = {}) {
   const discovery = await (await fetch(`${stack.issuer}/.well-known/openid-configuration`)).json()
   assert.equal(discovery.issuer, stack.issuer)
   const verifier = base64url(randomBytes(32))

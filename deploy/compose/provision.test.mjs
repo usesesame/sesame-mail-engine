@@ -120,6 +120,8 @@ test('the engine checks mail through the account server and allows only the Mail
   assert.deepEqual(desired.directory.acceptedAudiences, { 'sesame-mail': true });
   assert.equal(desired.directory.skipAudienceValidation, false);
   assert.equal(desired.directory.unscopedTokens, 'interoperable');
+  assert.equal(desired.directory.claimUsername, 'preferred_username');
+  assert.equal(desired.directory.usernameDomain, 'example.test');
   assert.deepEqual(desired.asn, { '@type': 'Disabled' });
   assert.equal(desired.tracer.rotate, 'daily');
   assert.equal(desired.tracer.path, '/var/log/sesame-mail');
