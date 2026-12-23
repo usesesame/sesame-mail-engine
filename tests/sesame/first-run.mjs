@@ -28,6 +28,7 @@ import {
 import { database } from './database.mjs'
 import { onInterrupt } from './interrupt.mjs'
 import { exportLab } from './restore.mjs'
+import { startServiceHost } from './service-host.mjs'
 
 const restoreRun = process.argv.includes('--restore')
 const browserRun = restoreRun || process.argv.includes('--browser')
@@ -39,7 +40,7 @@ assert.ok(process.env.SESAME_SERVER_DIR, 'SESAME_SERVER_DIR must name a sesame-s
 const project = `sesame-mail-first-run-test-${secret(5, 'hex')}`
 const serverDatabase = `${project}-server-db`
 const postgresImage = 'postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58'
-const ports = { serverDatabase: 55472, api: 58787, catcher: 2527, proxy: 55431 }
+const ports = { serverDatabase: 55472, api: 58787, catcher: 2527, service: 2528, proxy: 55431 }
 const domain = 'mail.example.test'
 const origins = {
   api: `http://localhost:${ports.api}`,
@@ -344,11 +345,15 @@ function engineEnvironment(secrets) {
     SESAME_MAIL_CACHE_TTL_SECS: '5',
     SESAME_SMTP_RELAY_HOST: '127.0.0.1',
     SESAME_SMTP_RELAY_PORT: String(ports.catcher),
+    SESAME_MAIL_SERVICE_HOST: 'localhost',
+    SESAME_MAIL_SERVICE_PORT: String(ports.service),
+    SESAME_MAIL_SERVICE_ADDRESSES: `support@${domain}`,
     SESAME_MAIL_PUBLIC_URL: 'http://127.0.0.1:55488',
   }
 }
 
 let engineEnvironmentInUse
+let serviceHost
 
 function engineFileLog() {
   const files = mkdtempSync(join(work, 'engine-files-'))
@@ -375,6 +380,30 @@ async function startEngine() {
   chmodSync(secrets, 0o755)
   chmodSync(join(secrets, 'tls.key'), 0o644)
   chmodSync(join(secrets, 'tls.crt'), 0o644)
+  const unknown = join(work, 'unknown-host')
+  mkdirSync(unknown)
+  run('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '2',
+    '-subj', '/CN=unknown authority',
+    '-keyout', join(unknown, 'tls.key'), '-out', join(unknown, 'tls.crt'),
+  ])
+  const issue = (folder) => {
+    const key = join(folder, 'service.key')
+    const cert = join(folder, 'service.crt')
+    run('openssl', [
+      'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '2',
+      '-subj', '/CN=service host', '-addext', 'subjectAltName=DNS:localhost', '-addext', 'basicConstraints=critical,CA:FALSE',
+      '-CA', join(folder, 'tls.crt'), '-CAkey', join(folder, 'tls.key'), '-keyout', key, '-out', cert,
+    ])
+    const issued = { key: readFileSync(key), cert: readFileSync(cert) }
+    rmSync(key)
+    rmSync(cert)
+    return issued
+  }
+  serviceHost = await startServiceHost({
+    port: ports.service, accepts: ['support@service-mail.invalid'], trusted: issue(secrets), untrusted: issue(unknown),
+  })
+  cleanups.push(() => serviceHost.close())
   const environment = engineEnvironment(secrets)
   useEngine(environment)
   for (const round of browserRun ? ['first'] : ['first', 'second']) {
@@ -605,12 +634,71 @@ async function checkExternalDelivery(ada) {
   assert.equal(limited.submission.notCreated.send.description,
     'Server rejected DATA: 550 5.7.1 Limit of 15 external recipients in 60 minutes. Try later or ask Support for a higher limit.')
 
+  await checkServiceAddress(ada)
+  await checkServiceCertificate(ada)
+
   step('removing the recovery address through Account')
   await confirmPassword(ada)
   const removed = await ada.session.call('DELETE', '/v1/account/recovery-email')
   assert.equal(removed.status, 200)
   assert.equal(removed.body.user.emailVerified, false)
   await checkUnverified(ada, 'after removal')
+}
+
+const serviceBody = 'Fictional question for the service mailbox.'
+const serviceSubject = `Service ${Date.now()}`
+
+async function checkServiceAddress(ada) {
+  const from = ada.key.address
+  const to = `support@${domain}`
+  step('sending to an address kept on the service host')
+  const sent = await send(ada, { from, to: [to], subject: serviceSubject, text: serviceBody })
+  assert.ok(sent.submission?.created?.send, `the send was refused: ${JSON.stringify(sent.submission ?? sent.error)}`)
+  const message = await until('delivery to the service host', 30, () => serviceHost.messages[0])
+  assert.equal(message.from, from)
+  assert.deepEqual(message.to, ['support@service-mail.invalid'])
+  assert.ok(message.encrypted)
+  assert.match(message.raw, new RegExp(`^To: .*${to.replace('.', '\\.')}`, 'mi'))
+  assert.ok(message.raw.includes(serviceBody))
+  assert.doesNotMatch(message.raw, /service-mail\.invalid/)
+  await until('service queue drain', 15, () => queuedMessages().length === 0)
+
+  step('refusing other unknown names and outside senders')
+  const other = await send(ada, { from, to: [`supports@${domain}`], subject: serviceSubject, text: serviceBody })
+  assert.ok(other.submission?.created?.send, JSON.stringify(other.submission))
+  const [[, refused]] = await jmap(ada, [
+    ['EmailSubmission/get', { accountId: ada.jmap.accountId, ids: [other.submission.created.send.id] }, '0'],
+  ])
+  assert.equal(refused.list[0]?.undoStatus, 'final')
+  assert.match(refused.list[0].deliveryStatus[`supports@${domain}`].smtpReply, /^550/)
+  assert.deepEqual(queuedMessages(), [])
+  for (const recipient of [to, 'support@service-mail.invalid']) {
+    const replies = await smtpConversation(25, ['EHLO partner.test', 'MAIL FROM:<someone@partner.test>', `RCPT TO:<${recipient}>`])
+    assert.match(replies.at(-1), /^550/, `${recipient} was accepted: ${replies.join('')}`)
+  }
+  assert.equal(serviceHost.messages.length, 1)
+}
+
+async function checkServiceCertificate(ada) {
+  step('keeping service mail queued while the host shows an unknown certificate')
+  serviceHost.useUntrusted()
+  const started = serviceHost.handshakes.length
+  const sent = await send(ada, { from: ada.key.address, to: [`support@${domain}`], subject: serviceSubject, text: serviceBody })
+  assert.ok(sent.submission?.created?.send, JSON.stringify(sent.submission))
+  await until('a retry with the unknown certificate', 240, () => serviceHost.handshakes.length >= started + 2)
+  await until('the message back in the queue', 15, () => queuedMessages()[0]?.due > Date.now() / 1000)
+  assert.ok(serviceHost.handshakes.slice(started).every((result) => result === 'refused'), serviceHost.handshakes.join(', '))
+  assert.equal(serviceHost.messages.length, 1)
+  assert.equal(serviceHost.plaintextEnvelopes, 0)
+  assert.equal(queuedMessages().length, 1)
+
+  step('cancelling the queued service mail')
+  const id = sent.submission.created.send.id
+  const [[, cancelled]] = await jmap(ada, [
+    ['EmailSubmission/set', { accountId: ada.jmap.accountId, update: { [id]: { undoStatus: 'canceled' } } }, '0'],
+  ])
+  assert.ok(id in (cancelled.updated ?? {}), JSON.stringify(cancelled))
+  await until('the cancelled mail leaving the queue', 15, () => queuedMessages().length === 0)
 }
 
 async function journey() {
@@ -843,8 +931,8 @@ async function journey() {
   assert.match(engineLog, /Authentication successful/, 'the engine log could not be read')
   assert.doesNotMatch(engineLog, /Downloaded ASN\/Geo data/)
   const mailContent = {
-    'a subject': [subject, aliasSubject, e2eSubject, inboundSubject, unverifiedSubject, relaySubject, limitedSubject, duringOutage.e2eSubject, retried.e2eSubject],
-    'a message body': ['fictional first run message', 'Sent from an alias', 'Hello from outside', refusedBody, relayBody, secretLine, duringOutage.secretLine, retried.secretLine],
+    'a subject': [subject, aliasSubject, e2eSubject, inboundSubject, unverifiedSubject, relaySubject, limitedSubject, serviceSubject, duringOutage.e2eSubject, retried.e2eSubject],
+    'a message body': ['fictional first run message', 'Sent from an alias', 'Hello from outside', refusedBody, relayBody, serviceBody, secretLine, duringOutage.secretLine, retried.secretLine],
     'an access token': [ada.accessToken, grace.accessToken, carolMail.accessToken, otherApp.accessToken],
   }
   for (const [label, values] of Object.entries(mailContent)) {

@@ -2,6 +2,12 @@ const STALWART = 'urn:stalwart:jmap';
 const CORE = 'urn:ietf:params:jmap:core';
 const SECRETS = '/run/secrets/sesame-mail';
 const SINGLETON = 'singleton';
+export const SERVICE_DOMAIN = 'service-mail.invalid';
+const SERVICE_NAME = 'service-mail';
+const ENGINE_TLS_STRATEGIES = [
+  { name: 'invalid-tls', description: 'Allow invalid TLS certificates', allowInvalidCerts: true },
+  { name: 'default', description: 'Default TLS settings', allowInvalidCerts: false },
+];
 export const SPAM_RULES_URL = 'file:///usr/share/sesame-mail/spam-filter/spam-filter-rules.json.gz';
 
 export function readSettings(env = process.env) {
@@ -69,6 +75,35 @@ export function readSettings(env = process.env) {
     problems.push('SESAME_SMTP_RELAY_PORT is not a port');
   }
 
+  const serviceHost = text('SESAME_MAIL_SERVICE_HOST', '').toLowerCase();
+  const servicePort = Number(text('SESAME_MAIL_SERVICE_PORT', '25'));
+  const serviceAddresses = [
+    ...new Set(
+      text('SESAME_MAIL_SERVICE_ADDRESSES', '')
+        .split(',')
+        .map((address) => address.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ];
+  if (Boolean(serviceHost) !== serviceAddresses.length > 0) {
+    problems.push('SESAME_MAIL_SERVICE_HOST and SESAME_MAIL_SERVICE_ADDRESSES must be set together');
+  }
+  if (serviceHost && serviceHost !== 'localhost' && !domainPattern.test(serviceHost)) {
+    problems.push('SESAME_MAIL_SERVICE_HOST is not a host name');
+  }
+  if (serviceHost && !(Number.isInteger(servicePort) && servicePort > 0 && servicePort < 65536)) {
+    problems.push('SESAME_MAIL_SERVICE_PORT is not a port');
+  }
+  for (const address of serviceAddresses) {
+    const [localPart, domain, ...rest] = address.split('@');
+    if (rest.length > 0 || !/^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?$/.test(localPart) || !domains.includes(domain)) {
+      problems.push('SESAME_MAIL_SERVICE_ADDRESSES holds an address outside the served domains');
+    }
+  }
+  if (new Set(serviceAddresses.map((address) => address.split('@')[0])).size !== serviceAddresses.length) {
+    problems.push('SESAME_MAIL_SERVICE_ADDRESSES repeats a name on two domains');
+  }
+
   const settings = {
     adminUrl: origin('SESAME_MAIL_ADMIN_URL', { privateNetwork: true }),
     adminPassword: text('SESAME_MAIL_SETUP_PASSWORD'),
@@ -84,6 +119,9 @@ export function readSettings(env = process.env) {
     proxyNetworks,
     relayHost,
     relayPort,
+    serviceHost,
+    servicePort,
+    serviceAddresses,
     listenerAddress: text('SESAME_MAIL_LISTEN_ADDRESS', '[::]'),
     ports: {
       smtp: 25,
@@ -98,6 +136,89 @@ export function readSettings(env = process.env) {
     if (!(Number.isInteger(port) && port >= 0 && port < 65536)) problems.push(`${name} port is not a port`);
   }
   return { settings, problems };
+}
+
+export function serviceMail(settings) {
+  const route = [{ if: 'is_local_domain(rcpt_domain)', then: "'local'" }];
+  const tls = [{ if: "retry_num > 0 && last_error == 'tls'", then: "'invalid-tls'" }];
+  const expression = (matches, otherwise) => ({ match: Object.fromEntries(matches.map((match, index) => [index, match])), else: otherwise });
+  if (!settings.serviceHost) {
+    return { recipient: expression([], 'false'), strategy: { route: expression(route, "'mx'"), tls: expression(tls, "'default'") } };
+  }
+  const toService = { if: `rcpt_domain == '${SERVICE_DOMAIN}'`, then: `'${SERVICE_NAME}'` };
+  return {
+    script: {
+      name: SERVICE_NAME,
+      description: 'Mail from signed-in senders to addresses kept on the service mail host',
+      isActive: true,
+      contents: [
+        'require ["variables", "envelope"];',
+        '',
+        `if envelope :is "to" [${settings.serviceAddresses.map((address) => `"${address}"`).join(', ')}] {`,
+        '  if envelope :localpart :matches "to" "*" {',
+        `    set "envelope.to" "\${1}@${SERVICE_DOMAIN}";`,
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+    },
+    tls: {
+      name: SERVICE_NAME,
+      description: 'Verified TLS to the service mail host',
+      startTls: 'require',
+      allowInvalidCerts: false,
+      dane: 'disable',
+      mtaSts: 'disable',
+    },
+    route: {
+      '@type': 'Relay',
+      name: SERVICE_NAME,
+      description: 'Service mail host',
+      host: settings.serviceHost,
+      port: settings.servicePort,
+      protocol: 'smtp',
+      implicitTls: false,
+      allowInvalidCerts: false,
+    },
+    recipient: expression([{ if: '!is_empty(authenticated_as)', then: `'${SERVICE_NAME}'` }], 'false'),
+    strategy: {
+      route: expression([toService, ...route], "'mx'"),
+      tls: expression([toService, ...tls], "'default'"),
+    },
+  };
+}
+
+async function provisionServiceMail(client, settings, log) {
+  const service = serviceMail(settings);
+  const parts = [
+    ['SieveSystemScript', service.script],
+    ['MtaTlsStrategy', service.tls],
+    ['MtaRoute', service.route],
+  ];
+  if (settings.serviceHost) {
+    const strategies = await client.all('MtaTlsStrategy');
+    for (const strategy of ENGINE_TLS_STRATEGIES) {
+      if (!strategies.some((item) => item.name === strategy.name)) {
+        await client.set('MtaTlsStrategy', { create: { new: strategy } });
+      }
+    }
+    for (const [type, desired] of parts) {
+      await client.upsert(type, (item) => item.name === SERVICE_NAME, desired, { immutable: ['name'] });
+    }
+    await client.updateSingleton('MtaOutboundStrategy', service.strategy);
+    await client.updateSingleton('MtaStageRcpt', { script: service.recipient });
+    log(`Mail to ${settings.serviceAddresses.length} service addresses goes through ${settings.serviceHost}.`);
+    return;
+  }
+  const stale = [];
+  for (const [type] of parts) {
+    for (const item of await client.all(type)) if (item.name === SERVICE_NAME) stale.push([type, item.id]);
+  }
+  if (stale.length === 0) return;
+  await client.updateSingleton('MtaStageRcpt', { script: service.recipient });
+  await client.updateSingleton('MtaOutboundStrategy', service.strategy);
+  for (const [type, id] of stale) await client.set(type, { destroy: [id] });
+  log('The service mail route is removed.');
 }
 
 export function desiredObjects(settings) {
@@ -333,6 +454,8 @@ export async function provision(client, settings, log = console.log) {
     await client.upsert('MtaRoute', (item) => item.name === route.name, route, { immutable: ['name'] });
   }
   log(settings.relayHost ? `Outbound mail goes through ${settings.relayHost}.` : 'Outbound mail goes to MX hosts.');
+
+  await provisionServiceMail(client, settings, log);
 
   await client.updateSingleton('Asn', { '@type': 'Resource', asnUrls: {}, geoUrls: {} });
   await client.updateSingleton('Asn', desired.asn);

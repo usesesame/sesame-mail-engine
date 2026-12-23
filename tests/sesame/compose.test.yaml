@@ -13,6 +13,7 @@ services:
     ports: !reset []
     environment:
       STALWART_HEALTHCHECK_URL: http://127.0.0.1:55488/healthz/ready
+      SSL_CERT_FILE: /run/secrets/sesame-mail/tls.crt
       HTTPS_PROXY: http://127.0.0.1:${SESAME_TEST_PROXY_PORT:?}
       HTTP_PROXY: http://127.0.0.1:${SESAME_TEST_PROXY_PORT:?}
       NO_PROXY: 127.0.0.1,localhost

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { RegistryClient, SPAM_RULES_URL, desiredObjects, provision, readSettings } from './provision.mjs';
+import { RegistryClient, SERVICE_DOMAIN, SPAM_RULES_URL, desiredObjects, provision, readSettings } from './provision.mjs';
 
 const env = {
   SESAME_MAIL_ADMIN_URL: 'http://mail-setup:8080',
@@ -14,8 +14,8 @@ const env = {
   SESAME_MAIL_INTERNAL_SECRET: 'fictional-internal-secret-0123456789abcdef',
 };
 
-const singletons = new Set(['SystemSettings', 'Authentication', 'Http', 'Asn', 'SpamSettings']);
-const immutableNames = new Set(['NetworkListener', 'MtaRoute']);
+const singletons = new Set(['SystemSettings', 'Authentication', 'Http', 'Asn', 'SpamSettings', 'MtaStageRcpt', 'MtaOutboundStrategy']);
+const immutableNames = new Set(['NetworkListener', 'MtaRoute', 'MtaTlsStrategy', 'SieveSystemScript']);
 const singletonDefaults = { Asn: { '@type': 'Disabled' } };
 
 function fakeEngine(seed = {}) {
@@ -233,4 +233,108 @@ test('a refused change stops setup with the engine reason', async () => {
     provision(new RegistryClient({ ...settings, fetchImpl }), settings, () => {}),
     /x:Domain\/set was refused\. new: invalidProperties name/,
   );
+});
+
+const serviceEnv = {
+  ...env,
+  SESAME_MAIL_SERVICE_HOST: 'old-mail.example.test',
+  SESAME_MAIL_SERVICE_ADDRESSES: 'Support@example.test, billing@example.test',
+};
+
+test('service addresses need a host and a name on a served domain', () => {
+  assert.deepEqual(readSettings(serviceEnv).problems, []);
+  assert.deepEqual(readSettings(serviceEnv).settings.serviceAddresses, ['support@example.test', 'billing@example.test']);
+  for (const [change, expected] of [
+    [{ SESAME_MAIL_SERVICE_HOST: '' }, 'must be set together'],
+    [{ SESAME_MAIL_SERVICE_ADDRESSES: '' }, 'must be set together'],
+    [{ SESAME_MAIL_SERVICE_HOST: 'old mail' }, 'is not a host name'],
+    [{ SESAME_MAIL_SERVICE_PORT: '0' }, 'is not a port'],
+    [{ SESAME_MAIL_SERVICE_ADDRESSES: 'support@other.example' }, 'outside the served domains'],
+    [{ SESAME_MAIL_SERVICE_ADDRESSES: '@example.test' }, 'outside the served domains'],
+    [{ SESAME_MAIL_SERVICE_ADDRESSES: '*@example.test' }, 'outside the served domains'],
+    [{ SESAME_MAIL_SERVICE_ADDRESSES: 'a"b@example.test' }, 'outside the served domains'],
+    [{ SESAME_MAIL_SERVICE_ADDRESSES: 'support@example.test@example.test' }, 'outside the served domains'],
+    [{ SESAME_MAIL_SERVICE_ADDRESSES: 'support@example.test,support@alias.example.test' }, 'repeats a name'],
+  ]) {
+    const { problems } = readSettings({ ...serviceEnv, ...change });
+    assert.ok(problems.some((problem) => problem.includes(expected)), `${JSON.stringify(change)} gave ${JSON.stringify(problems)}`);
+  }
+});
+
+test('only signed-in senders reach the service host and its certificate is always checked', async () => {
+  const engine = fakeEngine(upstreamDefaults);
+  const { settings } = readSettings(serviceEnv);
+  const client = new RegistryClient({ ...settings, fetchImpl: engine.fetchImpl });
+  await provision(client, settings, () => {});
+  const [recipient] = engine.list('MtaStageRcpt');
+  assert.deepEqual(recipient, {
+    script: { match: { 0: { if: '!is_empty(authenticated_as)', then: "'service-mail'" } }, else: 'false' },
+  });
+  const [script] = engine.list('SieveSystemScript');
+  assert.equal(script.isActive, true);
+  assert.ok(script.contents.includes('envelope :is "to" ["support@example.test", "billing@example.test"]'));
+  assert.ok(script.contents.includes(`set "envelope.to" "\${1}@${SERVICE_DOMAIN}"`));
+  const route = engine.list('MtaRoute').find((item) => item.name === 'service-mail');
+  assert.equal(route['@type'], 'Relay');
+  assert.equal(route.host, 'old-mail.example.test');
+  assert.equal(route.port, 25);
+  assert.equal(route.allowInvalidCerts, false);
+  const tls = engine.list('MtaTlsStrategy').find((item) => item.name === 'service-mail');
+  assert.equal(tls.startTls, 'require');
+  assert.equal(tls.allowInvalidCerts, false);
+  const [strategy] = engine.list('MtaOutboundStrategy');
+  for (const expression of [strategy.route, strategy.tls]) {
+    assert.deepEqual(expression.match[0], { if: `rcpt_domain == '${SERVICE_DOMAIN}'`, then: "'service-mail'" });
+  }
+  assert.deepEqual(strategy.route.match[1], { if: 'is_local_domain(rcpt_domain)', then: "'local'" });
+  assert.equal(strategy.route.else, "'mx'");
+  assert.equal(strategy.tls.else, "'default'");
+
+  const contents = () => JSON.stringify([...engine.store].map(([type, objects]) => [type, [...objects]]));
+  const before = contents();
+  await provision(client, settings, () => {});
+  assert.equal(contents(), before);
+});
+
+test('removing the service host restores the engine routing before it deletes the route', async () => {
+  const engine = fakeEngine(upstreamDefaults);
+  const { settings } = readSettings(serviceEnv);
+  await provision(new RegistryClient({ ...settings, fetchImpl: engine.fetchImpl }), settings, () => {});
+  engine.calls.length = 0;
+  const { settings: plain } = readSettings(env);
+  await provision(new RegistryClient({ ...plain, fetchImpl: engine.fetchImpl }), plain, () => {});
+  assert.deepEqual(engine.list('SieveSystemScript'), []);
+  assert.deepEqual(engine.list('MtaTlsStrategy').map((strategy) => strategy.name).sort(), ['default', 'invalid-tls']);
+  assert.deepEqual(engine.list('MtaRoute').map((route) => route.name).sort(), ['local', 'mx']);
+  assert.deepEqual(engine.list('MtaStageRcpt'), [{ script: { match: {}, else: 'false' } }]);
+  assert.deepEqual(engine.list('MtaOutboundStrategy'), [{
+    route: { match: { 0: { if: 'is_local_domain(rcpt_domain)', then: "'local'" } }, else: "'mx'" },
+    tls: { match: { 0: { if: "retry_num > 0 && last_error == 'tls'", then: "'invalid-tls'" } }, else: "'default'" },
+  }]);
+  const changes = engine.calls.filter(([method]) => method.endsWith('/set'));
+  const reset = changes.findIndex(([method]) => method === 'x:MtaOutboundStrategy/set');
+  const destroyed = changes.findIndex(([method, args]) => method === 'x:SieveSystemScript/set' && args.destroy);
+  assert.ok(reset >= 0 && reset < destroyed);
+});
+
+test('setup without a service host leaves the engine routing alone', async () => {
+  const engine = fakeEngine(upstreamDefaults);
+  const { settings } = readSettings(env);
+  await provision(new RegistryClient({ ...settings, fetchImpl: engine.fetchImpl }), settings, () => {});
+  const touched = engine.calls.filter(([method]) => method.endsWith('/set')).map(([method]) => method);
+  for (const type of ['MtaStageRcpt', 'MtaOutboundStrategy', 'MtaTlsStrategy', 'SieveSystemScript']) {
+    assert.ok(!touched.includes(`x:${type}/set`), type);
+  }
+});
+
+test('a fresh engine keeps its own TLS strategies beside the service one', async () => {
+  const fresh = fakeEngine();
+  const { settings } = readSettings(serviceEnv);
+  await provision(new RegistryClient({ ...settings, fetchImpl: fresh.fetchImpl }), settings, () => {});
+  const byName = (engine) => Object.fromEntries(engine.list('MtaTlsStrategy').map((item) => [item.name, item.allowInvalidCerts]));
+  assert.deepEqual(byName(fresh), { 'invalid-tls': true, default: false, 'service-mail': false });
+
+  const changed = fakeEngine({ MtaTlsStrategy: [{ name: 'default', allowInvalidCerts: false, tlsTimeout: 9000 }] });
+  await provision(new RegistryClient({ ...settings, fetchImpl: changed.fetchImpl }), settings, () => {});
+  assert.equal(changed.list('MtaTlsStrategy').find((item) => item.name === 'default').tlsTimeout, 9000);
 });
