@@ -25,6 +25,11 @@ const allowedExactFiles = new Set([
   'Dockerfile',
   'NOTICE',
   'crates/common/src/lib.rs',
+  'crates/common/src/ipc.rs',
+  'crates/smtp/src/queue/manager.rs',
+  'crates/smtp/src/queue/manager/retry.rs',
+  'crates/smtp/src/queue/manager/retry/tests.rs',
+  'crates/smtp/src/queue/spool.rs',
   'crates/common/src/cache/directory.rs',
   'crates/common/src/manager/defaults.rs',
   'crates/directory/src/lib.rs',
@@ -55,6 +60,29 @@ function changedFiles() {
     .filter(Boolean)
   return [...new Set([...tracked, ...untracked])].sort()
 }
+
+test('queue retry allows only the reviewed engine files', () => {
+  const paths = [
+    'crates/common/src/ipc.rs',
+    'crates/smtp/src/queue/manager.rs',
+    'crates/smtp/src/queue/spool.rs',
+    'crates/smtp/src/queue/manager/retry.rs',
+    'crates/smtp/src/queue/manager/retry/tests.rs',
+  ]
+  for (const path of paths) {
+    assert.equal(isAllowedPath(path), true, path)
+    assert.equal(isAllowedPath(path + '.bak'), false, path)
+    assert.equal(isAllowedPath(path + '/other.rs'), false, path)
+  }
+  for (const path of [
+    'crates/common/src/ipc/subscribers.rs',
+    'crates/smtp/src/queue/lease.rs',
+    'crates/smtp/src/queue/spool/other.rs',
+    'crates/smtp/src/queue/manager/retry/other.rs',
+    'crates/jmap/src/registry/mapping/queued_message.rs',
+    'crates/registry/src/schema/enums.rs',
+  ]) assert.equal(isAllowedPath(path), false, path)
+})
 
 test('fork diff stays strictly inside the approved touchpoints', () => {
   const files = changedFiles()

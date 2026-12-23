@@ -405,7 +405,7 @@ impl RegistryWrite {
     }
 }
 
-fn lock_id(queue_id: QueueId, queue_name: QueueName) -> [u8; 16] {
+pub(super) fn lock_id(queue_id: QueueId, queue_name: QueueName) -> [u8; 16] {
     let mut id = [0; 16];
     id[..8].copy_from_slice(&queue_id.to_be_bytes());
     id[8..].copy_from_slice(queue_name.as_ref());
@@ -1398,7 +1398,7 @@ struct SaveMerge {
     released: ReleasedQuota,
 }
 
-fn queue_event_class(queue_id: QueueId, queue_name: QueueName, due: u64) -> ValueClass {
+pub(super) fn queue_event_class(queue_id: QueueId, queue_name: QueueName, due: u64) -> ValueClass {
     ValueClass::Queue(QueueClass::MessageEvent(store::write::QueueEvent {
         due,
         queue_id,

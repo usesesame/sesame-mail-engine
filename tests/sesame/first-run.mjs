@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -25,13 +25,18 @@ import {
   signInToMail,
   waitForEmail,
 } from './journey.mjs'
+import { database } from './database.mjs'
+import { onInterrupt } from './interrupt.mjs'
+import { exportLab } from './restore.mjs'
 
+const restoreRun = process.argv.includes('--restore')
+const browserRun = restoreRun || process.argv.includes('--browser')
 const here = dirname(fileURLToPath(import.meta.url))
 const engineRoot = resolve(here, '../..')
 const serverDir = resolve(process.env.SESAME_SERVER_DIR ?? '')
 assert.ok(process.env.SESAME_SERVER_DIR, 'SESAME_SERVER_DIR must name a sesame-server checkout')
 
-const project = 'sesame-mail-first-run-test'
+const project = `sesame-mail-first-run-test-${secret(5, 'hex')}`
 const serverDatabase = `${project}-server-db`
 const postgresImage = 'postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58'
 const ports = { serverDatabase: 55472, api: 58787, catcher: 2527, proxy: 55431 }
@@ -45,6 +50,10 @@ const origins = {
 }
 const work = mkdtempSync(join(tmpdir(), 'sesame-mail-first-run-'))
 const caught = []
+const relayRecipient = 'retry@partner.test'
+const relayEnvelopes = []
+const relayAttempts = []
+let relayAcceptedAt
 const proxied = []
 const lookupHosts = ['openphish.com:443', 'data.phishtank.com:443', 'disposable.github.io:443', 'gist.githubusercontent.com:443']
 const cleanups = []
@@ -102,10 +111,19 @@ function startCatcher() {
         if (collecting) {
           const end = buffer.indexOf('\r\n.\r\n')
           if (end < 0) return
-          caught.push({ from, to, raw: buffer.slice(0, end).replace(/\r\n\.\./g, '\r\n.') })
+          const message = { from, to, raw: buffer.slice(0, end).replace(/\r\n\.\./g, '\r\n.') }
           buffer = buffer.slice(end + 5)
           collecting = false
           to = []
+          if (message.to.includes(relayRecipient)) {
+            relayAttempts.push(message)
+            if (relayAttempts.length === 1) {
+              socket.write('451 4.3.0 Try again later\r\n')
+              continue
+            }
+            relayAcceptedAt = Date.now() / 1000
+          }
+          caught.push(message)
           socket.write('250 2.0.0 caught\r\n')
           continue
         }
@@ -119,7 +137,9 @@ function startCatcher() {
           from = /<([^>]*)>/.exec(line)?.[1] ?? ''
           socket.write('250 ok\r\n')
         } else if (verb === 'RCPT') {
-          to.push(/<([^>]*)>/.exec(line)?.[1] ?? '')
+          const recipient = /<([^>]*)>/.exec(line)?.[1] ?? ''
+          if (recipient.endsWith('@partner.test')) relayEnvelopes.push(recipient)
+          to.push(recipient)
           socket.write('250 ok\r\n')
         } else if (verb === 'DATA') {
           collecting = true
@@ -224,15 +244,14 @@ function serverEnvironment() {
     SESAME_ADMIN_ORIGIN: origins.admin,
     SESAME_SESSION_SECURE: 'false',
     SESAME_ADMIN_SESSION_SECURE: 'false',
-    SESAME_REGISTRATION_MODE: 'public',
+    SESAME_REGISTRATION_MODE: 'invite',
     SESAME_ENV: 'development',
     SESAME_DEPLOYMENT_PROFILE: 'project',
     SESAME_CAPABILITY_SIGNING_KEY: secret(),
     SESAME_ADMIN_ENCRYPTION_KEY: secret(32, 'hex'),
     SESAME_ADMIN_IP_PEPPER: secret(32, 'hex'),
     SESAME_SYNC_OWNER_PEPPER: secret(32, 'hex'),
-    SESAME_NAME_PEPPER: secret(32, 'hex'),
-    SESAME_SMTP_ADDR: `127.0.0.1:${ports.catcher}`,
+    SESAME_SMTP_ADDR: browserRun ? '' : `127.0.0.1:${ports.catcher}`,
     SESAME_SMTP_FROM: 'Sesame <accounts@example.test>',
     SESAME_SMTP_ALLOW_INSECURE_LOCAL: 'true',
     SESAME_SIGNUP_WORK_BITS: '8',
@@ -257,19 +276,21 @@ function serverEnvironment() {
 const mailSecret = secret(36)
 let apiEnvironment
 
-async function startServer() {
+async function startAccountDatabase(container) {
   step('starting the account server database')
-  spawnSync('docker', ['rm', '--force', serverDatabase], { stdio: 'ignore' })
   run('docker', [
-    'run', '--detach', '--name', serverDatabase,
+    'run', '--detach', '--name', container,
     '--env', 'POSTGRES_USER=sesame', '--env', 'POSTGRES_PASSWORD=fictional-first-run-db', '--env', 'POSTGRES_DB=sesame',
     '--publish', `127.0.0.1:${ports.serverDatabase}:5432`, postgresImage,
   ])
-  cleanups.push(() => spawnSync('docker', ['rm', '--force', serverDatabase], { stdio: 'ignore' }))
+  cleanups.push(() => run('docker', ['rm', '--force', '--volumes', container]))
   await until('the account server database', 60, () =>
-    spawnSync('docker', ['exec', serverDatabase, 'pg_isready', '-h', '127.0.0.1', '-U', 'sesame', '-d', 'sesame']).status === 0,
+    spawnSync('docker', ['exec', container, 'pg_isready', '-h', '127.0.0.1', '-U', 'sesame', '-d', 'sesame']).status === 0,
   )
+}
 
+async function startServer() {
+  await startAccountDatabase(serverDatabase)
   step('building the account server')
   const bin = join(work, 'bin')
   for (const command of ['api', 'migrate', 'adminctl']) {
@@ -280,22 +301,25 @@ async function startServer() {
   }
   apiEnvironment = serverEnvironment()
   await until('the database migration', 30, () => spawnSync(join(bin, 'migrate'), [], { env: apiEnvironment }).status === 0)
-  const log = join(work, 'api.log')
-  const api = spawn(join(bin, 'api'), [], { env: apiEnvironment, stdio: ['ignore', 'pipe', 'pipe'] })
-  const output = []
-  api.stdout.on('data', (chunk) => output.push(chunk))
-  api.stderr.on('data', (chunk) => output.push(chunk))
-  cleanups.push(() => {
-    api.kill('SIGTERM')
-    writeFileSync(log, Buffer.concat(output))
-  })
-  await until('the account server', 60, async () => {
-    if (api.exitCode !== null) throw new Error(`the account server exited\n${Buffer.concat(output)}`)
-    const response = await fetch(`${origins.api}/.well-known/openid-configuration`)
-    return response.status === 200
-  })
+  await launchApi(bin)
   run(join(bin, 'adminctl'), ['bootstrap', 'operator.first-run@example.test'], { env: apiEnvironment })
   return bin
+}
+
+let api
+async function launchApi(bin) {
+  api = spawn(join(bin, 'api'), [], { env: apiEnvironment, stdio: 'ignore' })
+  await until('the account server', 60, async () => {
+    assert.equal(api.exitCode, null)
+    return (await fetch(`${origins.api}/.well-known/openid-configuration`)).ok
+  })
+}
+
+async function stopApi() {
+  if (!api || api.exitCode !== null || api.signalCode) return
+  const stopped = new Promise((resolve) => api.once('exit', resolve))
+  api.kill('SIGTERM')
+  await stopped
 }
 
 function engineEnvironment(secrets) {
@@ -332,6 +356,13 @@ function engineFileLog() {
   return spawnSync('sh', ['-c', 'cat "$0"/*/* 2>/dev/null', files], { encoding: 'utf8' }).stdout
 }
 
+function useEngine(environment) {
+  engineEnvironmentInUse = environment
+  cleanups.push(() => {
+    run('docker', ['compose', '--profile', 'setup', 'down', '--volumes', '--remove-orphans'], { env: environment })
+  })
+}
+
 async function startEngine() {
   step('creating the engine certificate')
   const secrets = join(work, 'secrets')
@@ -345,15 +376,11 @@ async function startEngine() {
   chmodSync(join(secrets, 'tls.key'), 0o644)
   chmodSync(join(secrets, 'tls.crt'), 0o644)
   const environment = engineEnvironment(secrets)
-  engineEnvironmentInUse = environment
-  cleanups.push(() => {
-    const logs = spawnSync('docker', ['compose', 'logs', '--no-color'], { env: environment, encoding: 'utf8' })
-    writeFileSync(join(work, 'engine.log'), `${logs.stdout}${logs.stderr}${engineFileLog()}`)
-    spawnSync('docker', ['compose', '--profile', 'setup', 'down', '--volumes', '--remove-orphans'], { env: environment, stdio: 'ignore' })
-  })
-  for (const round of ['first', 'second']) {
+  useEngine(environment)
+  for (const round of browserRun ? ['first'] : ['first', 'second']) {
     step(`applying the engine configuration, ${round} time`)
     await runWhileServing(join(engineRoot, 'deploy/compose/apply-config.sh'), [], { env: environment, stdio: ['ignore', 'inherit', 'inherit'] })
+    if (round === 'first') await checkSpamRules()
   }
 }
 
@@ -397,6 +424,195 @@ function encryptedPart(raw) {
   return match[0]
 }
 
+function encryptedMessage(ada, grace) {
+  const secretLine = `Encrypted line ${Date.now()}`
+  const armored = encryptTo(ada.key, grace.key.publicKey, `Content-Type: text/plain; charset=utf-8\r\n\r\n${secretLine}\r\n`)
+  const e2eSubject = `E2E hello ${Date.now()}`
+  const boundary = 'first-run-boundary'
+  const raw = [
+    `From: <ada@${domain}>`,
+    `To: <grace@${domain}>`,
+    `Subject: ${e2eSubject}`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: <${secret(12)}@${domain}>`,
+    'MIME-Version: 1.0',
+    `Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary="${boundary}"`,
+    '',
+    `--${boundary}`,
+    'Content-Type: application/pgp-encrypted',
+    '',
+    'Version: 1',
+    '',
+    `--${boundary}`,
+    'Content-Type: application/octet-stream; name="encrypted.asc"',
+    '',
+    armored.trim(),
+    '',
+    `--${boundary}--`,
+    '',
+  ].join('\r\n')
+  return { secretLine, e2eSubject, raw }
+}
+
+function compose(...args) {
+  return run('docker', ['compose', ...args], { env: engineEnvironmentInUse }).trim()
+}
+
+const postgresCommand = ['exec', '-T', 'postgres', 'psql', '-h', '127.0.0.1', '-p', '55480', '-U', 'sesamemail', '-v', 'ON_ERROR_STOP=1']
+
+function queuedMessages() {
+  const rows = compose(...postgresCommand, '-Atc',
+    "select encode(e.k,'hex'), encode(substring(q.k from 9 for 8),'hex') from e full join q on e.k = substring(q.k from 17)")
+  return rows ? rows.split('\n').map(row => {
+    const [id, due] = row.split('|')
+    assert.match(id, /^[0-9a-f]{16}$/)
+    assert.match(due, /^[0-9a-f]{16}$/)
+    return { id, due: parseInt(due, 16) }
+  }) : []
+}
+
+async function checkCopy(account, role, { e2eSubject, secretLine }) {
+  const accountId = account.jmap.accountId
+  const boxes = await mailboxes(account)
+  const [[, query], [, emails]] = await jmap(account, [
+    ['Email/query', { accountId, calculateTotal: true }, 'q'],
+    ['Email/get', { accountId, '#ids': { resultOf: 'q', name: 'Email/query', path: '/ids' }, properties: ['subject', 'blobId', 'mailboxIds'] }, 'g'],
+  ])
+  assert.equal(emails.list.length, query.total)
+  const copies = emails.list.filter(email => email.subject === e2eSubject)
+  assert.equal(copies.length, 1)
+  assert.ok(copies[0].mailboxIds[boxes[role]])
+  const stored = await downloadBlob(account, copies[0].blobId)
+  assert.ok(!stored.includes(secretLine))
+  assert.ok(decryptWith(account.key, encryptedPart(stored)).includes(secretLine))
+}
+
+async function checkRecovery(ada, grace, outage) {
+  step(`queuing encrypted mail before ${outage}`)
+  assert.deepEqual(queuedMessages(), [])
+  const message = encryptedMessage(ada, grace)
+  const result = await send(ada, { from: ada.key.address, to: [grace.key.address], raw: message.raw, holdFor: 12 })
+  assert.ok(result.submission?.created?.send)
+  const pending = queuedMessages()
+  assert.equal(pending.length, 1)
+  const [original] = pending
+  assert.ok(original.due > Date.now() / 1000)
+  if (outage === 'account outage') {
+    await stopApi()
+    assert.deepEqual(queuedMessages(), pending)
+    step('checking queued delivery and temporary refusal of new mail during the outage')
+    const envelope = ['EHLO partner.test', 'MAIL FROM:<someone@partner.test>']
+    const replies = await smtpConversation(25, envelope)
+    assert.deepEqual(replies.map(reply => reply[0]), ['2', '2', '4'])
+    await until('local delivery during account outage', 45, () => queuedMessages().length === 0)
+    assert.ok(Date.now() / 1000 >= original.due)
+    await launchApi(stack.bin)
+    const restored = await smtpConversation(25, [...envelope, `RCPT TO:<grace@${domain}>`])
+    assert.deepEqual(restored.map(reply => reply[0]), ['2', '2', '2', '2'])
+  } else {
+    step('forcing a temporary blob read failure and waiting for a durable retry')
+    await runWhileServing('docker', ['compose', ...postgresCommand, '-c', 'begin; lock table t in access exclusive mode; select pg_sleep(25); rollback'],
+      { env: engineEnvironmentInUse, stdio: 'ignore' })
+    const retry = queuedMessages()
+    assert.equal(retry.length, 1)
+    assert.equal(retry[0].id, original.id)
+    assert.ok(retry[0].due > Date.now() / 1000 && retry[0].due > original.due)
+    step('replacing the engine with a retry pending')
+    const before = compose('ps', '-q', 'mail-engine')
+    compose('stop', 'mail-engine')
+    assert.deepEqual(queuedMessages(), retry)
+    compose('up', '-d', '--no-deps', '--force-recreate', '--wait', 'mail-engine')
+    assert.notEqual(compose('ps', '-q', 'mail-engine'), before)
+    assert.deepEqual(queuedMessages(), retry)
+  }
+  step(`checking queue drain and both encrypted copies after ${outage}`)
+  await until('queue drain', 180, () => queuedMessages().length === 0)
+  await checkCopy(grace, 'inbox', message)
+  await checkCopy(ada, 'sent', message)
+  return message
+}
+
+const refusedBody = 'This message must stay on the host.'
+const relayBody = 'Fictional delivery after a temporary refusal.'
+const relaySubject = `Relay ${Date.now()}`
+const unverifiedSubject = `Unverified ${Date.now()}`
+const limitedSubject = `Limited ${Date.now()}`
+
+async function checkUnverified(ada, state) {
+  step(`refusing outside mail ${state}`)
+  const refused = await send(ada, {
+    from: ada.key.address, to: ['unverified@partner.test'], subject: `${unverifiedSubject} ${state}`, text: refusedBody,
+  })
+  assert.equal(refused.submission?.notCreated?.send?.type, 'forbiddenToSend')
+  assert.equal(refused.submission.notCreated.send.description,
+    'Server rejected DATA: 550 5.7.1 Verify your email address in Account before sending outside Sesame.')
+  assert.deepEqual(queuedMessages(), [])
+}
+
+async function confirmPassword(account) {
+  const response = await account.session.call('POST', '/v1/account/reauthenticate', { json: { password: account.password } })
+  assert.equal(response.status, 204)
+}
+
+async function checkExternalDelivery(ada) {
+  const from = ada.key.address
+  await checkUnverified(ada, 'before verification')
+
+  step('requesting a confirmation email through Account')
+  const email = 'ada.first-run@example.test'
+  await confirmPassword(ada)
+  const requested = await ada.session.call('POST', '/v1/account/recovery-email', { json: { email } })
+  assert.equal(requested.status, 202)
+  const message = await stack.waitForServerMail(email, 'Your Sesame confirmation code')
+  const code = /Enter (\d{6}) in Sesame/.exec(message)?.[1]
+  assert.ok(code)
+  await checkUnverified(ada, 'while confirmation is pending')
+
+  step('confirming the recovery address through Account')
+  const confirmed = await ada.session.call('POST', '/v1/account/recovery-email/confirm', { json: { code } })
+  assert.equal(confirmed.status, 200)
+  assert.equal(confirmed.body.user.email, email)
+  assert.equal(confirmed.body.user.emailVerified, true)
+
+  step('sending through the relay after verification on Mail Free')
+  const result = await send(ada, { from, to: [relayRecipient], subject: relaySubject, text: relayBody })
+  assert.ok(result.submission?.created?.send)
+  await until('first relay attempt', 30, () => relayAttempts.length)
+  step('checking that the relay refusal leaves one retry queued')
+  const pending = await until('scheduled retry', 15, () => {
+    const queue = queuedMessages()
+    if (queue.length === 1 && queue[0].due > Date.now() / 1000) return queue[0]
+  })
+  assert.equal(relayAttempts.length, 1)
+  assert.equal(caught.some((item) => item.to.includes(relayRecipient)), false)
+  step('waiting for the relay retry')
+  await until('relay acceptance', 180, () => caught.some((item) => item.to.includes(relayRecipient)))
+  assert.ok(relayAcceptedAt >= pending.due)
+  await until('relay queue drain', 15, () => queuedMessages().length === 0)
+
+  step('counting To, CC and hidden recipients against the same hourly limit')
+  const to = Array.from({ length: 15 }, (_, index) => `friend${index}@partner.test`)
+  const raw = [
+    `From: <${from}>`,
+    `To: ${to.slice(0, 13).join(', ')}`,
+    `Cc: ${to[13]}`,
+    `Subject: ${limitedSubject}`,
+    '',
+    refusedBody,
+  ].join('\r\n')
+  const limited = await send(ada, { from, to, raw })
+  assert.equal(limited.submission?.notCreated?.send?.type, 'forbiddenToSend')
+  assert.equal(limited.submission.notCreated.send.description,
+    'Server rejected DATA: 550 5.7.1 Limit of 15 external recipients in 60 minutes. Try later or ask Support for a higher limit.')
+
+  step('removing the recovery address through Account')
+  await confirmPassword(ada)
+  const removed = await ada.session.call('DELETE', '/v1/account/recovery-email')
+  assert.equal(removed.status, 200)
+  assert.equal(removed.body.user.emailVerified, false)
+  await checkUnverified(ada, 'after removal')
+}
+
 async function journey() {
   const keys = join(work, 'keys')
   mkdirSync(keys, { recursive: true, mode: 0o700 })
@@ -436,6 +652,9 @@ async function journey() {
   const storedPlain = await downloadBlob(grace, received.blobId)
   assert.ok(!storedPlain.includes('fictional first run message'), 'the stored copy is readable without Grace key')
   assert.match(decryptWith(grace.key, encryptedPart(storedPlain)), /fictional first run message/)
+
+  const duringOutage = await checkRecovery(ada, grace, 'account outage')
+  const retried = await checkRecovery(ada, grace, 'engine restart')
 
   step('sending from an alias claimed while the token is live')
   const alias = await mailApi(stack, ada, 'POST', '/v1/mail/aliases', { localPart: 'ada.alias' })
@@ -483,32 +702,7 @@ async function journey() {
   }
 
   step('sending end to end encrypted mail')
-  const secretLine = `Encrypted line ${Date.now()}`
-  const armored = encryptTo(ada.key, grace.key.publicKey, `Content-Type: text/plain; charset=utf-8\r\n\r\n${secretLine}\r\n`)
-  const e2eSubject = `E2E hello ${Date.now()}`
-  const boundary = 'first-run-boundary'
-  const raw = [
-    `From: <ada@${domain}>`,
-    `To: <grace@${domain}>`,
-    `Subject: ${e2eSubject}`,
-    `Date: ${new Date().toUTCString()}`,
-    `Message-ID: <${Date.now()}@${domain}>`,
-    'MIME-Version: 1.0',
-    `Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary="${boundary}"`,
-    '',
-    `--${boundary}`,
-    'Content-Type: application/pgp-encrypted',
-    '',
-    'Version: 1',
-    '',
-    `--${boundary}`,
-    'Content-Type: application/octet-stream; name="encrypted.asc"',
-    '',
-    armored.trim(),
-    '',
-    `--${boundary}--`,
-    '',
-  ].join('\r\n')
+  const { secretLine, e2eSubject, raw } = encryptedMessage(ada, grace)
   const e2e = await send(ada, { from: `ada@${domain}`, to: [`grace@${domain}`], raw })
   assert.ok(e2e.submission?.created?.send, `the encrypted send was refused: ${JSON.stringify(e2e.submission ?? e2e.error)}`)
   const e2eMail = await waitForEmail(grace, (email) => email.subject === e2eSubject)
@@ -584,19 +778,7 @@ async function journey() {
   const unknown = await smtpConversation(25, ['EHLO partner.test', 'MAIL FROM:<someone@partner.test>', `RCPT TO:<nobody@${domain}>`])
   assert.match(unknown.at(-1), /^550/, `an unknown recipient was accepted: ${unknown.join('')}`)
 
-  step('refusing outside mail on the free plan')
-  const externalSubject = `External ${Date.now()}`
-  const external = await send(ada, { from: `ada@${domain}`, to: ['friend@partner.test'], subject: externalSubject, text: 'Should be refused on the free plan.' })
-  const externalId = external.submission?.created?.send?.id
-  if (externalId) {
-    await until('the external refusal', 20, async () => {
-      const [[, status]] = await jmap(ada, [['EmailSubmission/get', { accountId, ids: [externalId] }, '0']])
-      return /paid Sesame Mail plan/.test(JSON.stringify(status.list[0]?.deliveryStatus ?? {}))
-    })
-  } else {
-    assert.match(JSON.stringify(external.submission?.notCreated ?? external.error), /paid Sesame Mail plan|forbidden/i)
-  }
-  assert.equal(caught.some((item) => item.raw.includes(externalSubject)), false, 'free plan mail left the host')
+  await checkExternalDelivery(ada)
 
   step('reporting abuse')
   const reporter = browser(origins.api, origins.web)
@@ -637,13 +819,32 @@ async function journey() {
     return response.status === 401 || response.status === 403
   })
 
+  step('checking for delayed duplicates after recovery')
+  for (const message of [duringOutage, retried]) {
+    await checkCopy(grace, 'inbox', message)
+    await checkCopy(ada, 'sent', message)
+  }
+
+  step('checking for refused or duplicate deliveries at the relay')
+  assert.deepEqual(queuedMessages(), [])
+  assert.deepEqual(relayEnvelopes, [relayRecipient, relayRecipient])
+  assert.equal(relayAttempts.length, 2)
+  for (const attempt of relayAttempts) {
+    assert.equal(attempt.from, ada.key.address)
+    assert.deepEqual(attempt.to, [relayRecipient])
+    assert.ok(attempt.raw.includes(relaySubject))
+    assert.ok(attempt.raw.includes(relayBody))
+  }
+  const accepted = caught.filter((item) => item.to.some((address) => address.endsWith('@partner.test')))
+  assert.deepEqual(accepted, [relayAttempts[1]])
+
   step('checking that the engine fetched no address data and logged no mail content')
   const engineLog = engineFileLog()
   assert.match(engineLog, /Authentication successful/, 'the engine log could not be read')
   assert.doesNotMatch(engineLog, /Downloaded ASN\/Geo data/)
   const mailContent = {
-    'a subject': [subject, aliasSubject, e2eSubject, inboundSubject, externalSubject],
-    'a message body': ['fictional first run message', 'Sent from an alias', 'Hello from outside', 'Should be refused on the free plan', secretLine],
+    'a subject': [subject, aliasSubject, e2eSubject, inboundSubject, unverifiedSubject, relaySubject, limitedSubject, duringOutage.e2eSubject, retried.e2eSubject],
+    'a message body': ['fictional first run message', 'Sent from an alias', 'Hello from outside', refusedBody, relayBody, secretLine, duringOutage.secretLine, retried.secretLine],
     'an access token': [ada.accessToken, grace.accessToken, carolMail.accessToken, otherApp.accessToken],
   }
   for (const [label, values] of Object.entries(mailContent)) {
@@ -652,7 +853,76 @@ async function journey() {
   assertPinnedRules(spamRuleUpdates(engineLog))
 }
 
+function databases(accountContainer) {
+  return {
+    accounts: database(accountContainer, 'sesame', '5432'),
+    engine: database(compose('ps', '-q', 'postgres'), 'sesamemail', '55480'),
+  }
+}
+
+async function restorePendingReply() {
+  const started = Date.now()
+  step('stopping writers with one accepted reply still queued')
+  const pending = queuedMessages()
+  assert.equal(pending.length, 1)
+  assert.ok(pending[0].due > Date.now() / 1000)
+  await stopApi()
+  compose('stop', 'mail-engine')
+  assert.deepEqual(queuedMessages(), pending)
+  step('encrypting both database dumps and the lab settings')
+  const source = databases(serverDatabase)
+  const readSnapshot = exportLab(work, source, apiEnvironment, engineEnvironmentInUse)
+  compose('stop', 'postgres', 'mail-log-retention')
+  run('docker', ['stop', serverDatabase])
+
+  step('recovering settings and starting fresh PostgreSQL clusters')
+  const restored = readSnapshot()
+  apiEnvironment = { ...serverEnvironment(), ...restored.credentials }
+  useEngine({
+    ...engineEnvironment(restored.directory),
+    COMPOSE_PROJECT_NAME: project + '-restored',
+    SESAME_TEST_DIR: restored.directory,
+    SESAME_MAIL_INTERNAL_SECRET: restored.credentials.SESAME_MAIL_INTERNAL_SECRET,
+  })
+  const restoredDatabase = serverDatabase + '-restored'
+  await startAccountDatabase(restoredDatabase)
+  compose('up', '-d', '--wait', 'postgres')
+  const target = databases(restoredDatabase)
+  for (const part of ['accounts', 'engine']) {
+    step('checking rollback and restoring ' + part)
+    target[part].testRestore(restored[part], source[part])
+  }
+  assert.deepEqual(queuedMessages(), pending)
+  step('starting recovered services and waiting for the original queue event')
+  await launchApi(stack.bin)
+  compose('up', '-d', '--no-build', '--wait', '--wait-timeout', '90', 'mail-engine', 'mail-log-retention')
+  await until('delivery from the restored queue', 90, () => queuedMessages().length === 0)
+  assert.ok(Date.now() / 1000 >= pending[0].due)
+  step('restored queue drained after ' + Math.ceil((Date.now() - started) / 1000) + ' seconds')
+  return () => {
+    step('restarting the recovered engine and checking for duplicate delivery')
+    compose('restart', 'mail-engine')
+    compose('up', '-d', '--no-build', '--wait', '--wait-timeout', '90', 'mail-engine')
+    assert.deepEqual(queuedMessages(), [])
+  }
+}
+
 let failed = false
+function cleanupLab(interrupted) {
+  if (interrupted) api?.kill('SIGTERM')
+  for (const cleanup of cleanups.reverse()) {
+    try {
+      cleanup()
+    } catch (error) {
+      failed = true
+      console.error("First run cleanup failed", error.name)
+    }
+  }
+  if (interrupted || restoreRun || !process.env.SESAME_KEEP_FIRST_RUN) rmSync(work, { recursive: true, force: true })
+  else console.log(`first run files kept in ${work}`)
+}
+
+onInterrupt(() => cleanupLab(true))
 try {
   startCatcher()
   startProxy()
@@ -660,27 +930,25 @@ try {
   stack.bin = await startServer()
   await startEngine()
   await checkSpamRules()
-  await journey()
+  if (browserRun) {
+    const { browserJourney } = await import('./browser.mjs')
+    await browserJourney({ stack, serverDir, domain, work, step, restore: restoreRun ? restorePendingReply : undefined })
+    assert.deepEqual(queuedMessages(), [])
+    assert.equal(caught.length, 0)
+    assert.equal(unexpectedRequests().length, 0)
+  } else {
+    await journey()
+  }
   step('passed')
 } catch (error) {
   failed = true
-  console.error(error)
+  console.error(`Failed during ${currentStep}: ${error.name}`)
+  for (const match of error.stack?.matchAll(/\/tests\/sesame\/[\w.-]+\.mjs:\d+:\d+/g) ?? []) console.error('    at', match[0])
 } finally {
-  for (const cleanup of cleanups.reverse()) {
-    try {
-      await cleanup()
-    } catch (error) {
-      console.error(error)
-    }
+  try {
+    await stopApi()
+  } finally {
+    cleanupLab(false)
   }
-  if (failed) {
-    for (const name of ['api.log', 'engine.log']) {
-      try {
-        console.error(`----- ${name}\n${readFileSync(join(work, name), 'utf8').slice(-20000)}`)
-      } catch {}
-    }
-  }
-  if (!process.env.SESAME_KEEP_FIRST_RUN) rmSync(work, { recursive: true, force: true })
-  else console.log(`first run files kept in ${work}`)
 }
 process.exitCode = failed ? 1 : 0

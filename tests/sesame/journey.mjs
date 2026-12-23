@@ -249,7 +249,7 @@ export async function mailboxes(account) {
   return Object.fromEntries(result.list.map((mailbox) => [mailbox.role ?? mailbox.name, mailbox.id]))
 }
 
-export async function send(account, { from, to, subject, text, raw }) {
+export async function send(account, { from, to, subject, text, raw, holdFor }) {
   const accountId = account.jmap.accountId
   const boxes = await mailboxes(account)
   const [[, identities]] = await jmap(account, [['Identity/get', { accountId, ids: null }, '0']])
@@ -305,7 +305,7 @@ export async function send(account, { from, to, subject, text, raw }) {
         send: {
           identityId: identity.id ?? identity,
           emailId: emailCreate ?? '#draft',
-          envelope: { mailFrom: { email: from }, rcptTo: to.map((email) => ({ email })) },
+          envelope: { mailFrom: holdFor ? { email: from, parameters: { HOLDFOR: String(holdFor) } } : { email: from }, rcptTo: to.map((email) => ({ email })) },
         },
       },
       onSuccessUpdateEmail: {
@@ -376,7 +376,7 @@ export function createPgpKey(root, address) {
 export function encryptTo(sender, recipientPublicKey, text) {
   gpg(sender.home, ['--import'], recipientPublicKey)
   const recipient = /fpr:+([0-9A-F]{40}):/.exec(gpg(sender.home, ['--with-colons', '--import-options', 'show-only', '--import'], recipientPublicKey))[1]
-  return gpg(sender.home, ['--armor', '--trust-model', 'always', '--encrypt', '--recipient', recipient], text)
+  return gpg(sender.home, ['--armor', '--trust-model', 'always', '--encrypt', '--recipient', recipient, '--recipient', sender.fingerprint], text)
 }
 
 export function decryptWith(owner, armored) {

@@ -182,6 +182,10 @@ pub enum CacheInvalidation {
 
 #[derive(Debug)]
 pub enum QueueEvent {
+    RetryFailed {
+        request: FailedDelivery,
+        reply: tokio::sync::oneshot::Sender<RetryResult>,
+    },
     Refresh(QueueRefresh),
     WorkerDone {
         queue_id: u64,
@@ -191,6 +195,23 @@ pub enum QueueEvent {
     Paused(bool),
     ReloadSettings,
     Stop,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FailedDelivery {
+    pub id: u64,
+    pub queue: QueueName,
+    pub version: store::write::ArchiveVersion,
+    pub attempt: u32,
+    pub due: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RetryResult {
+    Rescheduled,
+    Refused,
+    Busy,
+    Failed,
 }
 
 #[derive(Debug)]

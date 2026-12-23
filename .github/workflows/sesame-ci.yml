@@ -32,7 +32,8 @@ jobs:
         with:
           node-version: "26.13.1"
 
-      - run: node --test scripts/fork-boundary-check.mjs deploy/compose/provision.test.mjs deploy/compose/apply-config.test.mjs
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends age curl openssl
+      - run: node --test scripts/fork-boundary-check.mjs deploy/compose/provision.test.mjs deploy/compose/apply-config.test.mjs tests/sesame/*.test.mjs
       - run: node --check tests/sesame/journey.mjs && node --check tests/sesame/first-run.mjs
 
   rust:
@@ -48,6 +49,8 @@ jobs:
       - run: cargo test --locked -p smtp --no-default-features omit_body
 
       - run: cargo test --locked -p smtp --no-default-features auth_results
+
+      - run: SESAME_RETRY_SQLITE=1 cargo test --locked -p smtp --no-default-features --features store/sqlite queue::manager::retry
 
   first-run:
     runs-on: ubuntu-latest
@@ -83,6 +86,10 @@ jobs:
           cache-to: type=gha,scope=engine,mode=max
 
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gnupg
+
+      - run: node tests/sesame/image-health.mjs
+        env:
+          SESAME_MAIL_ENGINE_IMAGE: sesame-mail-engine:ci
 
       - run: node tests/sesame/first-run.mjs
         env:

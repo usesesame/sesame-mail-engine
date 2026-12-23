@@ -8,5 +8,6 @@
     "@type": "EnvironmentVariable",
     "variableName": "SESAME_MAIL_DB_PASSWORD"
   },
+  "options": "-c lock_timeout=2000ms",
   "poolMaxConnections": 10
 }

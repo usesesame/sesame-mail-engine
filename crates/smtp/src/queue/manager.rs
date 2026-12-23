@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+mod retry;
+
 use super::{
     Message, QueueId, QueuedMessage, Status,
     walk::{QueueWalk, WalkStep, walk_queues},
@@ -98,7 +100,14 @@ enum ScanEnd {
 impl SpawnQueue for mpsc::Receiver<QueueEvent> {
     fn spawn(self, core: Arc<Inner>) {
         tokio::spawn(async move {
+            #[cfg(target_os = "linux")]
+            let retry_task = (std::env::var("SESAME_MAIL_RETRY").as_deref() == Ok("mail-test"))
+                .then(|| tokio::spawn(retry::local::listen(core.clone())));
             Queue::new(core, self).start().await;
+            #[cfg(target_os = "linux")]
+            if let Some(task) = retry_task {
+                task.abort();
+            }
         });
     }
 
@@ -180,6 +189,22 @@ impl Queue {
                         }
                         QueueEvent::Refresh(QueueRefresh::All) => {
                             self.is_walk_due = true;
+                        }
+                        QueueEvent::RetryFailed { request, reply } => {
+                            if reply.is_closed() {
+                                break;
+                            }
+                            let outcome = retry::run(
+                                server.store(),
+                                server.in_memory_store(),
+                                &mut self.queues,
+                                self.is_paused,
+                                server.core.storage.coordinator.is_enabled(),
+                                self.revision,
+                                request,
+                            )
+                            .await;
+                            let _ = reply.send(outcome);
                         }
                         QueueEvent::Paused(paused) => {
                             self.core
