@@ -168,16 +168,19 @@ export async function signInToMail(stack, account, { scope = 'openid email profi
   }).toString()
   const started = await account.session.call('GET', authorize.toString())
   assert.equal(started.status, 302, `authorize returned ${started.status}: ${JSON.stringify(started.body)}`)
-  const login = new URL(started.headers.get('location'))
-  assert.equal(login.origin + login.pathname, `${stack.webOrigin}/oauth/login`)
-  const requestId = login.searchParams.get('requestId') ?? login.searchParams.get('authRequestID') ?? login.searchParams.get('id')
-  assert.ok(requestId, `login URL carried no request id: ${login}`)
-  const approved = expect(
-    await account.session.call('POST', '/v1/account/oidc/approve', { json: { requestId } }),
-    200,
-    'sign-in approval',
-  )
-  const callback = await account.session.call('GET', approved.redirectUrl)
+  let continueAt = started.headers.get('location')
+  const login = new URL(continueAt)
+  if (login.origin + login.pathname !== `${stack.apiOrigin}/oauth/authorize/callback`) {
+    assert.equal(login.origin + login.pathname, `${stack.webOrigin}/oauth/login`)
+    const requestId = login.searchParams.get('requestId') ?? login.searchParams.get('authRequestID') ?? login.searchParams.get('id')
+    assert.ok(requestId, `login URL carried no request id: ${login}`)
+    continueAt = expect(
+      await account.session.call('POST', '/v1/account/oidc/approve', { json: { requestId } }),
+      200,
+      'sign-in approval',
+    ).redirectUrl
+  }
+  const callback = await account.session.call('GET', continueAt)
   assert.equal(callback.status, 302, `callback returned ${callback.status}: ${JSON.stringify(callback.body)}`)
   const back = new URL(callback.headers.get('location'))
   assert.equal(back.origin + back.pathname, stack.redirectUri)
@@ -318,6 +321,27 @@ export async function send(account, { from, to, subject, text, raw, holdFor }) {
   const submission = responses.find(([name, , tag]) => name === 'EmailSubmission/set' && tag === 's')?.[1]
   const error = responses.find(([name]) => name === 'error')?.[1]
   return { submission, error, responses }
+}
+
+export async function useSieveScript(account, script) {
+  const accountId = account.jmap.accountId
+  const using = ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:sieve']
+  if (!script) {
+    const [[, stopped]] = await jmap(account, [['SieveScript/set', { accountId, onSuccessDeactivateScript: true }, '0']], using)
+    assert.ok(stopped.newState, JSON.stringify(stopped))
+    return
+  }
+  const upload = await fetch(new URL(`/jmap/upload/${accountId}/`, account.jmap.apiUrl), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${account.accessToken}`, 'content-type': 'application/sieve' },
+    body: script,
+  })
+  assert.ok(upload.ok, `script upload returned ${upload.status}`)
+  const { blobId } = await upload.json()
+  const [[, saved]] = await jmap(account, [
+    ['SieveScript/set', { accountId, create: { script: { name: 'away', blobId } }, onSuccessActivateScript: '#script' }, '0'],
+  ], using)
+  assert.ok(saved.created?.script, `the script was refused: ${JSON.stringify(saved)}`)
 }
 
 export async function waitForEmail(account, predicate, seconds = 30) {

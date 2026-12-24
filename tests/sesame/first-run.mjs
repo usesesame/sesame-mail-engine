@@ -26,6 +26,7 @@ import {
   waitForEmail,
 } from './journey.mjs'
 import { database } from './database.mjs'
+import { checkMailDeletion } from './deletion.mjs'
 import { onInterrupt } from './interrupt.mjs'
 import { exportLab } from './restore.mjs'
 import { startServiceHost } from './service-host.mjs'
@@ -54,6 +55,7 @@ const caught = []
 const relayRecipient = 'retry@partner.test'
 const relayEnvelopes = []
 const relayAttempts = []
+const deferred = []
 let relayAcceptedAt
 const proxied = []
 const lookupHosts = ['openphish.com:443', 'data.phishtank.com:443', 'disposable.github.io:443', 'gist.githubusercontent.com:443']
@@ -140,6 +142,11 @@ function startCatcher() {
         } else if (verb === 'RCPT') {
           const recipient = /<([^>]*)>/.exec(line)?.[1] ?? ''
           if (recipient.endsWith('@partner.test')) relayEnvelopes.push(recipient)
+          if (recipient.endsWith('@waiting.test')) {
+            deferred.push({ from, recipient })
+            socket.write('451 4.2.0 Try again later\r\n')
+            continue
+          }
           to.push(recipient)
           socket.write('250 ok\r\n')
         } else if (verb === 'DATA') {
@@ -905,6 +912,13 @@ async function journey() {
   await until('the suspended account losing Mail', 30, async () => {
     const response = await fetch(`${stack.jmapUrl}/jmap/session`, { headers: { authorization: `Bearer ${carolMail.accessToken}` } })
     return response.status === 401 || response.status === 403
+  })
+
+  await checkMailDeletion({
+    stack, domain, keys, neighbour: ada, step, until, compose, smtpConversation, stopApi, launchApi, deferred,
+    engineLog: engineFileLog,
+    engineQuery: (sql) => compose(...postgresCommand, '-Atc', sql),
+    accountQuery: (sql) => run('docker', ['exec', serverDatabase, 'psql', '-U', 'sesame', '-d', 'sesame', '-v', 'ON_ERROR_STOP=1', '-tAc', sql]).trim(),
   })
 
   step('checking for delayed duplicates after recovery')

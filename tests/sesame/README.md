@@ -13,6 +13,8 @@ node tests/sesame/first-run.mjs
 
 The test stops its own account API and replaces its engine container. It holds a transaction lock on the disposable blob table to force a retry. Allow several minutes for the normal retry interval. The queue checks read the pinned fork's PostgreSQL keys for messages and scheduled events. Keep those queries in sync with the store layout.
 
+The run also deletes an account and checks that its mailbox, stored bodies and waiting mail leave the engine. The waiting mail is a delayed message, an automatic reply and a forward, and somebody else's reply has to stay. It puts an unreadable row in the queue to check that the deletion is not reported while that row is in doubt. It holds deletions, stops the account server, answers 404 in its place, kills the engine partway and repeats the same deletion. It moves the recorded removal time back in the disposable database, so it does not wait the hour that open uploads get, and it leaves its own uploaded script out of the body check. The account server checkout must have the mail deletion routes.
+
 For Chrome, install the locked dependencies in the Mail client and the account server's `web/account` directory first. Use an existing Playwright installation and a compatible browser.
 
 ```sh

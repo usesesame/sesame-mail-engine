@@ -5,6 +5,7 @@
  */
 
 pub mod config;
+pub mod deletions;
 pub mod lookup;
 
 use crate::backend::oidc::OpenIdDirectory;

@@ -6753,6 +6753,7 @@ dependencies = [
  "compact_str",
  "coordinator",
  "crypto",
+ "directory",
  "dns-update",
  "email",
  "exchange",

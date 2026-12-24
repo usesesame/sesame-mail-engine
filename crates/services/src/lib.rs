@@ -7,6 +7,7 @@
 #![warn(clippy::large_futures)]
 
 use crate::index_queue::manager::spawn_index_queue_manager;
+use crate::sesame_deletions::spawn_mail_deletions;
 use crate::task_manager::{manager::spawn_task_manager, scheduler::spawn_task_scheduler};
 use broadcast::publisher::spawn_broadcast_publisher;
 use common::{
@@ -18,6 +19,7 @@ use std::sync::Arc;
 
 pub mod broadcast;
 pub mod index_queue;
+pub mod sesame_deletions;
 pub mod state_manager;
 pub mod task_manager;
 
@@ -64,7 +66,9 @@ impl SpawnServices for IpcReceivers {
             spawn_index_queue_manager(inner.clone());
 
             // Spawn task scheduler
-            spawn_task_scheduler(inner);
+            spawn_task_scheduler(inner.clone());
+
+            spawn_mail_deletions(inner);
         }
     }
 }

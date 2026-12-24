@@ -24,8 +24,19 @@ const allowedExactFiles = new Set([
   'AGENTS.md',
   'Dockerfile',
   'NOTICE',
+  'Cargo.lock',
+  'crates/services/Cargo.toml',
+  'crates/services/src/lib.rs',
+  'crates/services/src/sesame_deletions.rs',
+  'crates/services/src/sesame_deletions/plan.rs',
+  'crates/services/src/sesame_deletions/plan/tests.rs',
   'crates/common/src/lib.rs',
   'crates/common/src/ipc.rs',
+  'crates/email/src/message/delivery.rs',
+  'crates/email/src/sieve/ingest.rs',
+  'crates/smtp/src/outbound/local.rs',
+  'crates/smtp/src/queue/mod.rs',
+  'crates/smtp/src/reporting/mdn.rs',
   'crates/smtp/src/queue/manager.rs',
   'crates/smtp/src/queue/manager/retry.rs',
   'crates/smtp/src/queue/manager/retry/tests.rs',
@@ -82,6 +93,38 @@ test('queue retry allows only the reviewed engine files', () => {
     'crates/jmap/src/registry/mapping/queued_message.rs',
     'crates/registry/src/schema/enums.rs',
   ]) assert.equal(isAllowedPath(path), false, path)
+})
+
+test('mail deletion allows only the reviewed engine files', () => {
+  for (const path of [
+    'crates/services/Cargo.toml',
+    'crates/services/src/lib.rs',
+    'crates/services/src/sesame_deletions.rs',
+    'crates/services/src/sesame_deletions/plan.rs',
+    'crates/services/src/sesame_deletions/plan/tests.rs',
+    'crates/email/src/message/delivery.rs',
+    'crates/email/src/sieve/ingest.rs',
+    'crates/smtp/src/outbound/local.rs',
+    'crates/smtp/src/queue/mod.rs',
+    'crates/smtp/src/reporting/mdn.rs',
+  ]) {
+    assert.equal(isAllowedPath(path), true, path)
+    assert.equal(isAllowedPath(path + '.bak'), false, path)
+  }
+  for (const path of [
+    'Cargo.toml',
+    'crates/services/src/task_manager/tasks/destroy_account.rs',
+    'crates/services/src/task_manager/tasks/maintenance.rs',
+    'crates/jmap/src/registry/set.rs',
+    'crates/store/src/write/key.rs',
+  ]) assert.equal(isAllowedPath(path), false, path)
+})
+
+test('the only lock file change lets services use the directory crate', () => {
+  const changed = execFileSync('git', ['diff', '--unified=0', baseCommit, '--', 'Cargo.lock', 'crates/services/Cargo.toml'], { cwd: root, encoding: 'utf8' })
+    .split('\n')
+    .filter((line) => /^[+-](?![+-]{2} )/.test(line))
+  assert.deepEqual(changed, ['+ "directory",', '+directory = { path = "../directory" }'])
 })
 
 test('fork diff stays strictly inside the approved touchpoints', () => {

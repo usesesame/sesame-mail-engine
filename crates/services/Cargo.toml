@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 store = { path = "../store" }
 common = { path =  "../common" }
+directory = { path = "../directory" }
 coordinator = { path =  "../coordinator" }
 utils = { path =  "../utils" }
 trc = { path = "../trc" }
