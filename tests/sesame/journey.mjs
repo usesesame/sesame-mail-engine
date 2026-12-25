@@ -236,6 +236,12 @@ export async function jmapSession(stack, account) {
   return { ...account, jmap: { accountId, apiUrl: new URL(session.apiUrl, stack.jmapUrl).toString(), username: session.username } }
 }
 
+export async function openMailTogether(stack, account) {
+  const opened = await Promise.all(Array.from({ length: 8 }, () => jmapSession(stack, account)))
+  assert.equal(new Set(opened.map(({ jmap }) => jmap.accountId)).size, 1, 'one person was given several mailboxes')
+  return opened[0]
+}
+
 export async function jmap(account, methodCalls, using = ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:submission']) {
   const response = await fetch(account.jmap.apiUrl, {
     method: 'POST',

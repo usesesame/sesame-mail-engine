@@ -46,6 +46,8 @@ jobs:
 
       - run: cargo test --locked -p directory --no-default-features --features "sqlite postgres" sesame
 
+      - run: cargo test --locked -p common --no-default-features cache::directory
+
       - run: cargo test --locked -p services --no-default-features --features "directory/sqlite directory/postgres" sesame_deletions
 
       - run: cargo test --locked -p smtp --no-default-features omit_body

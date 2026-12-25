@@ -20,6 +20,7 @@ import {
   jmapSession,
   mailApi,
   mailboxes,
+  openMailTogether,
   proveWork,
   send,
   signInToMail,
@@ -58,6 +59,8 @@ const relayAttempts = []
 const deferred = []
 let relayAcceptedAt
 const proxied = []
+const directoryCacheSeconds = 5
+const pause = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000))
 const lookupHosts = ['openphish.com:443', 'data.phishtank.com:443', 'disposable.github.io:443', 'gist.githubusercontent.com:443']
 const cleanups = []
 let currentStep = 'starting'
@@ -349,7 +352,7 @@ function engineEnvironment(secrets) {
     SESAME_TEST_DIR: here,
     SESAME_TEST_PROXY_PORT: String(ports.proxy),
     SESAME_MAIL_LOG_LEVEL: 'info',
-    SESAME_MAIL_CACHE_TTL_SECS: '5',
+    SESAME_MAIL_CACHE_TTL_SECS: String(directoryCacheSeconds),
     SESAME_SMTP_RELAY_HOST: '127.0.0.1',
     SESAME_SMTP_RELAY_PORT: String(ports.catcher),
     SESAME_MAIL_SERVICE_HOST: 'localhost',
@@ -722,7 +725,7 @@ async function journey() {
     const key = createPgpKey(keys, `${name}@${domain}`)
     const published = await mailApi(stack, signed, 'PUT', '/v1/mail/pgp-key', { publicKey: key.publicKey })
     assert.ok(published.status < 300, `key for ${name} returned ${published.status}: ${JSON.stringify(published.body)}`)
-    const opened = await jmapSession(stack, signed)
+    const opened = await openMailTogether(stack, signed)
     assert.equal(opened.jmap.username, `${name}@${domain}`)
     assert.ok((await mailboxes(opened)).inbox, `${name} has no inbox`)
     people[name] = { ...opened, key }
@@ -771,6 +774,15 @@ async function journey() {
   })
   const afterDisable = await send(ada, { from: `ada.alias@${domain}`, to: [`grace@${domain}`], subject: `Disabled alias ${Date.now()}`, text: 'Should not leave.' })
   assert.ok(!afterDisable.submission?.created?.send, `a disabled alias still sends: ${JSON.stringify(afterDisable.submission)}`)
+
+  step('opening Mail several times at once after an address changed')
+  const extra = await mailApi(stack, ada, 'POST', '/v1/mail/aliases', { localPart: 'ada.extra' })
+  assert.ok(extra.status < 300, `alias returned ${extra.status}: ${JSON.stringify(extra.body)}`)
+  await pause(directoryCacheSeconds + 1)
+  assert.equal((await openMailTogether(stack, ada)).jmap.accountId, ada.jmap.accountId)
+  assert.equal((await mailApi(stack, ada, 'DELETE', `/v1/mail/aliases/${extra.body.id}`)).status, 204)
+  await pause(directoryCacheSeconds + 1)
+  assert.equal((await openMailTogether(stack, ada)).jmap.accountId, ada.jmap.accountId)
 
   step('refusing senders Ada does not own')
   const accountId = ada.jmap.accountId
@@ -914,6 +926,8 @@ async function journey() {
     return response.status === 401 || response.status === 403
   })
 
+  const firstAdaToken = ada.accessToken
+  Object.assign(ada, await jmapSession(stack, await signInToMail(stack, ada)))
   await checkMailDeletion({
     stack, domain, keys, neighbour: ada, step, until, compose, smtpConversation, stopApi, launchApi, deferred,
     engineLog: engineFileLog,
@@ -947,7 +961,7 @@ async function journey() {
   const mailContent = {
     'a subject': [subject, aliasSubject, e2eSubject, inboundSubject, unverifiedSubject, relaySubject, limitedSubject, serviceSubject, duringOutage.e2eSubject, retried.e2eSubject],
     'a message body': ['fictional first run message', 'Sent from an alias', 'Hello from outside', refusedBody, relayBody, serviceBody, secretLine, duringOutage.secretLine, retried.secretLine],
-    'an access token': [ada.accessToken, grace.accessToken, carolMail.accessToken, otherApp.accessToken],
+    'an access token': [firstAdaToken, ada.accessToken, grace.accessToken, carolMail.accessToken, otherApp.accessToken],
   }
   for (const [label, values] of Object.entries(mailContent)) {
     for (const value of values) assert.ok(!engineLog.includes(value), `the engine log holds ${label}`)

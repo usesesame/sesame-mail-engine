@@ -20,7 +20,7 @@ use registry::{
     },
     types::{datetime::UTCDateTime, id::ObjectId, list::List},
 };
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Duration};
 use store::registry::write::{RegistryWrite, RegistryWriteResult};
 // SPDX-SnippetBegin
 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -30,6 +30,8 @@ use registry::schema::enums::TenantStorageQuota;
 // SPDX-SnippetEnd
 use trc::AddContext;
 use types::id::Id;
+
+const SYNC_RETRIES: u32 = 6;
 
 pub struct AccountWithId {
     pub id: u32,
@@ -41,7 +43,22 @@ impl Server {
         &self,
         account: directory::Account,
     ) -> trc::Result<AccountWithId> {
-        Box::pin(self.sync_account(account)).await
+        retry_when_changed(
+            || Box::pin(self.sync_account(account.clone())),
+            || self.forget_missing_addresses(&account),
+        )
+        .await
+    }
+
+    async fn forget_missing_addresses(&self, account: &directory::Account) -> trc::Result<()> {
+        let (local, domain) = self.validate_address(&account.email).await?;
+        self.invalidate_local_negative_account_cache(local, domain.id);
+        for alias in &account.email_aliases {
+            if let Some((local, domain)) = self.validate_alias(alias).await? {
+                self.invalidate_local_negative_account_cache(local, domain.id);
+            }
+        }
+        Ok(())
     }
 
     pub async fn synchronize_group(&self, group: directory::Group) -> trc::Result<u32> {
@@ -247,8 +264,7 @@ impl Server {
                                 account: updated_account.into(),
                             })
                         }
-                        failure => Err(trc::AuthEvent::Error
-                            .into_err()
+                        failure => Err(sync_failure(&failure)
                             .caused_by(trc::location!())
                             .details("Failed to synchronize account with directory")
                             .reason(failure)),
@@ -417,8 +433,7 @@ impl Server {
                                     });
                                 }
                                 failure => {
-                                    return Err(trc::AuthEvent::Error
-                                        .into_err()
+                                    return Err(sync_failure(&failure)
                                         .caused_by(trc::location!())
                                         .details("Failed to enable encryption at rest on newly created account")
                                         .reason(failure));
@@ -431,8 +446,7 @@ impl Server {
                             account: account.into(),
                         })
                     }
-                    failure => Err(trc::AuthEvent::Error
-                        .into_err()
+                    failure => Err(sync_failure(&failure)
                         .caused_by(trc::location!())
                         .details("Failed to create account from directory")
                         .reason(failure)),
@@ -523,8 +537,7 @@ impl Server {
                         })));
                     }
                     failure => {
-                        return Err(trc::AuthEvent::Error
-                            .into_err()
+                        return Err(sync_failure(&failure)
                             .caused_by(trc::location!())
                             .details("Failed to update OpenPGP public key from directory")
                             .reason(failure));
@@ -553,8 +566,7 @@ impl Server {
                     allow_spam_training: false,
                 })))
             }
-            failure => Err(trc::AuthEvent::Error
-                .into_err()
+            failure => Err(sync_failure(&failure)
                 .caused_by(trc::location!())
                 .details("Failed to synchronize OpenPGP public key from directory")
                 .reason(failure)),
@@ -856,6 +868,141 @@ impl Server {
                 .caused_by(trc::location!())
                 .map(|domain| domain.map(|domain| (local, domain))),
             None => Ok(None),
+        }
+    }
+}
+
+fn sync_failure(failure: &RegistryWriteResult) -> trc::Error {
+    match failure {
+        RegistryWriteResult::PrimaryKeyConflict { .. } => {
+            trc::StoreEvent::AssertValueFailed.into_err()
+        }
+        _ => trc::AuthEvent::Error.into_err(),
+    }
+}
+
+async fn retry_when_changed<T, A, F>(
+    mut attempt: impl FnMut() -> A,
+    forget: impl Fn() -> F,
+) -> trc::Result<T>
+where
+    A: Future<Output = trc::Result<T>>,
+    F: Future<Output = trc::Result<()>>,
+{
+    for retry in 0..SYNC_RETRIES {
+        match attempt().await {
+            Err(err) if err.is_assertion_failure() => {
+                tokio::time::sleep(Duration::from_millis(10 << retry)).await;
+                forget().await?;
+            }
+            result => return result,
+        }
+    }
+    attempt().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{EmailAddress, EmailAddressRef};
+    use registry::schema::prelude::Property;
+    use std::cell::Cell;
+    use utils::cache::CacheWithTtl;
+
+    fn changed() -> trc::Error {
+        trc::StoreEvent::AssertValueFailed
+            .into_err()
+            .caused_by(trc::location!())
+    }
+
+    #[tokio::test]
+    async fn an_account_changed_by_another_request_is_read_again() {
+        let calls = Cell::new(0);
+        let result = retry_when_changed(
+            || {
+                calls.set(calls.get() + 1);
+                let call = calls.get();
+                async move { if call < 3 { Err(changed()) } else { Ok(call) } }
+            },
+            || async { Ok(()) },
+        )
+        .await;
+        assert_eq!(result.unwrap(), 3);
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_address_remembered_as_missing_is_looked_up_again() {
+        let missing: CacheWithTtl<EmailAddress, ()> = CacheWithTtl::new(1024, 64);
+        let address = EmailAddressRef::new("ada", 1);
+        missing.insert(EmailAddress::new("ada", 1), (), Duration::from_secs(3600));
+        assert!(missing.get(&address).is_some());
+        let result = retry_when_changed(
+            || async {
+                if missing.get(&address).is_some() {
+                    Err(changed())
+                } else {
+                    Ok(7)
+                }
+            },
+            || async {
+                missing.remove(&address);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn other_errors_are_not_repeated() {
+        let calls = Cell::new(0);
+        let result: trc::Result<()> = retry_when_changed(
+            || {
+                calls.set(calls.get() + 1);
+                async { Err(trc::AuthEvent::Failed.into_err()) }
+            },
+            || async { Ok(()) },
+        )
+        .await;
+        assert!(
+            result
+                .unwrap_err()
+                .matches(trc::EventType::Auth(trc::AuthEvent::Failed))
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_account_that_keeps_changing_ends_in_an_error() {
+        let calls = Cell::new(0);
+        let result: trc::Result<()> = retry_when_changed(
+            || {
+                calls.set(calls.get() + 1);
+                async { Err(changed()) }
+            },
+            || async { Ok(()) },
+        )
+        .await;
+        assert!(result.unwrap_err().is_assertion_failure());
+        assert_eq!(calls.get(), SYNC_RETRIES + 1);
+    }
+
+    #[test]
+    fn only_a_name_taken_meanwhile_counts_as_changed() {
+        let taken = RegistryWriteResult::PrimaryKeyConflict {
+            property: Property::Name,
+            existing_id: ObjectId::new(ObjectType::Account, Id::from(1u32)),
+        };
+        assert!(sync_failure(&taken).is_assertion_failure());
+        for failure in [
+            RegistryWriteResult::NotSupported,
+            RegistryWriteResult::ValidationError { errors: Vec::new() },
+            RegistryWriteResult::InvalidForeignKey {
+                object_id: ObjectId::new(ObjectType::Domain, Id::from(1u32)),
+            },
+        ] {
+            assert!(!sync_failure(&failure).is_assertion_failure());
         }
     }
 }
