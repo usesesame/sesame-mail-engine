@@ -88,6 +88,7 @@ jobs:
           context: .
           load: true
           tags: sesame-mail-engine:ci
+          labels: org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=engine
           cache-to: type=gha,scope=engine,mode=max
 
@@ -104,3 +105,15 @@ jobs:
         env:
           SESAME_MAIL_ENGINE_IMAGE: sesame-mail-engine:ci
           SESAME_SERVER_DIR: ${{ github.workspace }}/.ci/sesame-server
+
+      - run: docker save --output sesame-mail-engine.tar sesame-mail-engine:ci && gzip sesame-mail-engine.tar && sha256sum sesame-mail-engine.tar.gz && docker image inspect --format '{{.Id}}' sesame-mail-engine:ci
+        if: github.event_name != 'pull_request'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: sesame-mail-engine-${{ github.sha }}
+          path: sesame-mail-engine.tar.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
