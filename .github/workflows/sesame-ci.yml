@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -44,11 +44,11 @@ jobs:
 
       - run: rustup show active-toolchain
 
-      - run: cargo test --locked -p directory --no-default-features --features "sqlite postgres" sesame
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/sesame-mail-v1' }}
 
-      - run: cargo test --locked -p common --no-default-features cache::directory
-
-      - run: cargo test --locked -p services --no-default-features --features "directory/sqlite directory/postgres" sesame_deletions
+      - run: cargo test --locked -p directory -p common -p services --no-default-features --features "directory/sqlite directory/postgres" -- sesame cache::directory
 
       - run: cargo test --locked -p smtp --no-default-features omit_body
 
