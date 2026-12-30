@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import http from 'node:http'
-import { createPgpKey, createUsernameAccount, downloadBlob, expect, jmapSession, mailApi, send, signInToMail, useSieveScript, waitForEmail } from './journey.mjs'
+import { createPgpKey, createUsernameAccount, downloadBlob, expect, jmapSession, mailApi, send, signInToMail, useSieveScript, waitForStoredMail } from './journey.mjs'
 
 const holdFile = '/var/lib/stalwart/hold-mail-deletions'
 const pause = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000))
@@ -37,7 +37,7 @@ export async function checkMailDeletion({ stack, domain, keys, neighbour, step, 
   step('opening a mailbox that will be deleted')
   const staying = `Mail that stays ${Date.now()}`
   await deliver(neighbour.key.address, staying)
-  const kept = await waitForEmail(neighbour, (email) => email.subject === staying)
+  const kept = await waitForStoredMail(neighbour, staying)
   await useSieveScript(neighbour, 'require ["vacation"]; vacation "Back soon.";')
   await deliver(neighbour.key.address, `Mail that gets a reply ${Date.now()}`, 'first@waiting.test')
   await until("the neighbour's reply", 60, () => deferred.some(({ from, recipient }) => from === '' && recipient === 'first@waiting.test'))
@@ -54,7 +54,7 @@ export async function checkMailDeletion({ stack, domain, keys, neighbour, step, 
   const dave = { ...(await jmapSession(stack, signed)), key }
   const greeting = `Mail that goes away ${Date.now()}`
   await deliver(key.address, greeting)
-  await waitForEmail(dave, (email) => email.subject === greeting)
+  await waitForStoredMail(dave, greeting)
   const unsent = `Never delivered ${Date.now()}`
   const waiting = await send(dave, { from: key.address, to: [neighbour.key.address], subject: unsent, text: 'Fictional waiting message.', holdFor: 1800 })
   assert.ok(waiting.submission?.created?.send, JSON.stringify(waiting.submission ?? waiting.error))

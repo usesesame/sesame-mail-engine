@@ -24,7 +24,9 @@ import {
   proveWork,
   send,
   signInToMail,
+  encryptedPart,
   waitForEmail,
+  waitForStoredMail,
 } from './journey.mjs'
 import { database } from './database.mjs'
 import { checkMailDeletion } from './deletion.mjs'
@@ -457,12 +459,6 @@ function gpgText(home, args) {
   return run('gpg', ['--homedir', home, '--batch', ...args])
 }
 
-function encryptedPart(raw) {
-  const match = /-----BEGIN PGP MESSAGE-----[\s\S]+?-----END PGP MESSAGE-----/.exec(raw)
-  assert.ok(match, 'the stored copy holds no PGP message')
-  return match[0]
-}
-
 function encryptedMessage(ada, grace) {
   const secretLine = `Encrypted line ${Date.now()}`
   const armored = encryptTo(ada.key, grace.key.publicKey, `Content-Type: text/plain; charset=utf-8\r\n\r\n${secretLine}\r\n`)
@@ -745,7 +741,7 @@ async function journey() {
   const subject = `First run hello ${Date.now()}`
   const sent = await send(ada, { from: `ada@${domain}`, to: [`grace@${domain}`], subject, text: 'Hello Grace, this is a fictional first run message.' })
   assert.ok(sent.submission?.created?.send, `the send was refused: ${JSON.stringify(sent.submission ?? sent.error)}`)
-  const received = await waitForEmail(grace, (email) => email.subject === subject)
+  const received = await waitForStoredMail(grace, subject)
   assert.equal(received.from[0].email, `ada@${domain}`)
   const storedPlain = await downloadBlob(grace, received.blobId)
   assert.ok(!storedPlain.includes('fictional first run message'), 'the stored copy is readable without Grace key')
@@ -762,7 +758,7 @@ async function journey() {
     const attempt = await send(ada, { from: `ada.alias@${domain}`, to: [`grace@${domain}`], subject: aliasSubject, text: 'Sent from an alias.' })
     return attempt.submission?.created?.send
   }).catch((error) => assert.fail(`the alias could not send with the existing token: ${error.message}`))
-  const aliasMail = await waitForEmail(grace, (email) => email.subject === aliasSubject)
+  const aliasMail = await waitForStoredMail(grace, aliasSubject)
   assert.equal(aliasMail.from[0].email, `ada.alias@${domain}`)
 
   step('disabling the alias')
@@ -800,7 +796,7 @@ async function journey() {
     ])
     const submission = responses.find(([name]) => name === 'EmailSubmission/set')?.[1]
     const refusedAtSubmission = Boolean(submission?.notCreated?.s)
-    const delivered = await waitForEmail(grace, (email) => email.subject === spoofSubject, 8).then(() => true, () => false)
+    const delivered = await waitForStoredMail(grace, spoofSubject, 8).then(() => true, () => false)
     assert.equal(delivered, false, `${label} reached Grace: ${JSON.stringify(submission)}`)
     if (!refusedAtSubmission) {
       const [[, status]] = await jmap(ada, [['EmailSubmission/get', { accountId, ids: [submission.created.s.id] }, '0']])
@@ -835,7 +831,7 @@ async function journey() {
     'QUIT',
   ])
   assert.match(inbound[5], /^250/, `inbound mail was refused: ${inbound.join('')}`)
-  const inboundMail = await waitForEmail(grace, (email) => email.subject === inboundSubject)
+  const inboundMail = await waitForStoredMail(grace, inboundSubject)
   assert.equal(inboundMail.from[0].email, 'someone@partner.test')
   step('dropping Authentication-Results that claim this server')
   const resultsOf = (email) => email.headers.filter((header) => header.name.toLowerCase() === 'authentication-results').map((header) => header.value.trim())
@@ -862,7 +858,7 @@ async function journey() {
   ].join('\r\n')
   const forged = await send(ada, { from: `ada@${domain}`, to: [`grace@${domain}`], raw: forgedRaw })
   assert.ok(forged.submission?.created?.send, `the forged results send was refused: ${JSON.stringify(forged.submission ?? forged.error)}`)
-  const forgedMail = await waitForEmail(grace, (email) => email.subject === forgedSubject)
+  const forgedMail = await waitForStoredMail(grace, forgedSubject)
   assert.deepEqual(resultsOf(forgedMail).filter(claimsHost), [], 'a submitted message kept results that claim this server')
   assert.ok(resultsOf(forgedMail).some((value) => value.startsWith('mx.partner.test')), 'results from another host were removed')
 
@@ -876,7 +872,7 @@ async function journey() {
     'QUIT',
   ])
   assert.match(forgedInbound[5], /^250/, `inbound mail was refused: ${forgedInbound.join('')}`)
-  const forgedInboundMail = await waitForEmail(grace, (email) => email.subject === forgedInboundSubject)
+  const forgedInboundMail = await waitForStoredMail(grace, forgedInboundSubject)
   const ownResults = resultsOf(forgedInboundMail).filter(claimsHost)
   assert.equal(ownResults.length, 1, `expected only the server's own results: ${JSON.stringify(resultsOf(forgedInboundMail))}`)
   assert.doesNotMatch(ownResults[0], /bank\.example/)

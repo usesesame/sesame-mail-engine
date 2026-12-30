@@ -155,7 +155,8 @@ impl Server {
                 let remove_stale_aliases = account.authoritative_aliases
                     && current_user.aliases.iter().any(|existing| {
                         !desired_alias_keys.iter().any(|(name, dom_id)| {
-                            existing.domain_id == *dom_id && existing.name.eq_ignore_ascii_case(name)
+                            existing.domain_id == *dom_id
+                                && existing.name.eq_ignore_ascii_case(name)
                         })
                     });
                 let desired_quota = account.quota_bytes.filter(|quota| {
@@ -490,18 +491,13 @@ impl Server {
         if let EncryptionAtRest::Enabled(settings) = current
             && let Some(existing_obj) = self
                 .registry()
-                .get(ObjectId::new(
-                    ObjectType::PublicKey,
-                    settings.public_key,
-                ))
+                .get(ObjectId::new(ObjectType::PublicKey, settings.public_key))
                 .await
                 .caused_by(trc::location!())?
             && let ObjectInner::PublicKey(existing_pk) = &existing_obj.inner
         {
             if existing_pk.key.trim() == armor
-                && settings.encrypt_on_append
-                && !settings.allow_spam_training
-                && settings.header_protection == HeaderProtection::NoConfidentiality
+                && *settings == stored_mail_encryption(settings.public_key)
             {
                 return Ok(None);
             }
@@ -523,18 +519,12 @@ impl Server {
                         self.invalidate_caches(inv)
                             .await
                             .caused_by(trc::location!())?;
-                        if settings.encrypt_on_append
-                            && !settings.allow_spam_training
-                            && settings.header_protection == HeaderProtection::NoConfidentiality
-                        {
+                        if *settings == stored_mail_encryption(settings.public_key) {
                             return Ok(None);
                         }
-                        return Ok(Some(EncryptionAtRest::Enabled(EncryptionSettings {
-                            public_key: settings.public_key,
-                            header_protection: HeaderProtection::NoConfidentiality,
-                            encrypt_on_append: true,
-                            allow_spam_training: false,
-                        })));
+                        return Ok(Some(EncryptionAtRest::Enabled(stored_mail_encryption(
+                            settings.public_key,
+                        ))));
                     }
                     failure => {
                         return Err(sync_failure(&failure)
@@ -559,12 +549,9 @@ impl Server {
                 self.invalidate_caches(inv)
                     .await
                     .caused_by(trc::location!())?;
-                Ok(Some(EncryptionAtRest::Enabled(EncryptionSettings {
-                    public_key: id.id().into(),
-                    header_protection: HeaderProtection::NoConfidentiality,
-                    encrypt_on_append: true,
-                    allow_spam_training: false,
-                })))
+                Ok(Some(EncryptionAtRest::Enabled(stored_mail_encryption(
+                    id.id().into(),
+                ))))
             }
             failure => Err(sync_failure(&failure)
                 .caused_by(trc::location!())
@@ -901,10 +888,21 @@ where
     attempt().await
 }
 
+fn stored_mail_encryption(public_key: Id) -> EncryptionSettings {
+    EncryptionSettings {
+        public_key,
+        header_protection: HeaderProtection::Baseline,
+        encrypt_on_append: true,
+        allow_spam_training: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::{EmailAddress, EmailAddressRef};
+    use crate::storage::encryption::AccountEncryption;
+    use mail_parser::MessageParser;
     use registry::schema::prelude::Property;
     use std::cell::Cell;
     use utils::cache::CacheWithTtl;
@@ -1004,5 +1002,53 @@ mod tests {
         ] {
             assert!(!sync_failure(&failure).is_assertion_failure());
         }
+    }
+
+    const PUBLIC_KEY: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\
+\n\
+mDMEazWZMhYJKwYBBAHaRw8BAQdALJ7uMPVahh9f56JG08n1DcIoO6IbS1n5HbBv\n\
+O+52PNi0EjxhZGFAZXhhbXBsZS50ZXN0PoiTBBMWCgA7FiEEtdYi0HRGCz12M5hb\n\
+f8qe2GIJf7YFAms1mTICGwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AACgkQ\n\
+f8qe2GIJf7Y6BwEAr4L8qfZ4iFz/zMxMDktCJ2WAGY7pom/Fj7kTKaq619ABAMQ5\n\
+xsaL5zxp2fBQmjGxz+z1pMKc13nMYukf4f0KuqcJuDgEazWZMhIKKwYBBAGXVQEF\n\
+AQEHQPCoFDJKfADPvZ4B05xzhm84r45xn2XETsZ99cO8rVNZAwEIB4h4BBgWCgAg\n\
+FiEEtdYi0HRGCz12M5hbf8qe2GIJf7YFAms1mTICGwwACgkQf8qe2GIJf7Yn/QD/\n\
+WzQSYgBZ36tkROD+k5JWdsY0KyRSY42vQwp1bszfu2YBANolgNk0MJ+sJYKnXQAU\n\
+UY3qiN91OxWKK+QCnDcoiBoM\n\
+=/Eqn\n\
+-----END PGP PUBLIC KEY BLOCK-----";
+
+    const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn stored_mail_hides_its_subject() {
+        let public_key = PublicKey {
+            key: PUBLIC_KEY.to_string(),
+            authenticated_encryption: true,
+            ..Default::default()
+        };
+        let message = MessageParser::default()
+            .parse("From: <someone@partner.test>\r\nTo: <ada@example.test>\r\nSubject: Fictional plans\r\nKeywords: Fictional label\r\n\r\nSee you there.\r\n")
+            .unwrap();
+        let settings = stored_mail_encryption(Id::from(1u32));
+        let stored = AccountEncryption::build(&settings, Some(&public_key), NOW)
+            .encrypt(&message, NOW)
+            .unwrap()
+            .message;
+        let stored = String::from_utf8(stored).unwrap();
+        assert!(!stored.contains("Fictional"), "{stored}");
+        assert!(stored.contains("Subject: [...]"), "{stored}");
+        assert!(stored.contains("From: <someone@partner.test>"), "{stored}");
+    }
+
+    #[test]
+    fn an_account_that_shows_subjects_is_updated() {
+        let current = stored_mail_encryption(Id::from(1u32));
+        let earlier = EncryptionSettings {
+            header_protection: HeaderProtection::NoConfidentiality,
+            ..current.clone()
+        };
+        assert!(earlier != stored_mail_encryption(earlier.public_key));
+        assert!(current == stored_mail_encryption(current.public_key));
     }
 }
