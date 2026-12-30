@@ -21,8 +21,16 @@ const allowedPrefixes = [
 ]
 
 const allowedExactFiles = new Set([
+  '.github/DISCUSSION_TEMPLATE/community-discussions.yml',
+  '.github/ISSUE_TEMPLATE/bug-report.yml',
+  '.github/ISSUE_TEMPLATE/config.yml',
+  '.github/ISSUE_TEMPLATE/confirmed_issue.yml',
+  '.github/PULL_REQUEST_TEMPLATE.md',
   'AGENTS.md',
+  'CONTRIBUTING.md',
   'Dockerfile',
+  'README.md',
+  'SECURITY.md',
   'NOTICE',
   'Cargo.lock',
   'crates/services/Cargo.toml',

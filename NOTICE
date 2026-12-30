@@ -12,7 +12,7 @@ All builds of Sesame Mail Engine strictly disable proprietary features
 (--no-default-features --features "sqlite postgres rocks s3 keep") and
 exclude all LicenseRef-SEL enterprise code.
 
-Summary of modifications by Sesame Contributors:
+Summary of modifications by Sesame Contributors, made since 6 December 2026:
 - Added isolated SesameDirectory backend in crates/directory/src/backend/sesame/
 - Extended crates/common/src/cache/directory.rs for authoritative alias,
   storage quota, and OpenPGP public-key at-rest encryption synchronization
@@ -25,6 +25,15 @@ Summary of modifications by Sesame Contributors:
 - Ships a pinned copy of the upstream spam filter rules in the image
 - Adds no upstream web admin application by default, so a first start fetches
   no web admin bundle from GitHub (crates/common/src/manager/defaults.rs)
+- Removes the mailbox and waiting mail of deleted Sesame accounts, in
+  crates/services/src/sesame_deletions/, crates/email/ and crates/smtp/
+- Delivers mail for listed service addresses through another mail host, in
+  deploy/compose/
+- Retries queued mail through a private control and retries an account update
+  that another request changed first, in crates/smtp/src/queue/ and
+  crates/common/src/cache/directory.rs
+- Replaced the README, contribution guide, security policy, issue forms and
+  workflows of Stalwart with ones for this version
 
 Full AGPL-3.0-only license text is preserved in LICENSES/AGPL-3.0-only.txt.
 Corresponding source code for deployed binaries is published in full in
