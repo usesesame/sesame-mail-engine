@@ -120,11 +120,18 @@ test('mail deletion allows only the reviewed engine files', () => {
   ]) assert.equal(isAllowedPath(path), false, path)
 })
 
-test('the only lock file change lets services use the directory crate', () => {
+test('the only lock file changes let services use the directory crate and update serde_json', () => {
   const changed = execFileSync('git', ['diff', '--unified=0', baseCommit, '--', 'Cargo.lock', 'crates/services/Cargo.toml'], { cwd: root, encoding: 'utf8' })
     .split('\n')
     .filter((line) => /^[+-](?![+-]{2} )/.test(line))
-  assert.deepEqual(changed, ['+ "directory",', '+directory = { path = "../directory" }'])
+  assert.deepEqual(changed, [
+    '-version = "1.0.154"',
+    '+version = "1.0.157"',
+    '-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"',
+    '+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"',
+    '+ "directory",',
+    '+directory = { path = "../directory" }',
+  ])
 })
 
 test('fork diff stays strictly inside the approved touchpoints', () => {
