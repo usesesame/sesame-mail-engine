@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
-import { RegistryClient, SERVICE_DOMAIN, SPAM_RULES_URL, desiredObjects, provision, readSettings } from './provision.mjs';
+import { RegistryClient, SERVICE_DOMAIN, SPAM_RULES_URL, addSigningKeys, desiredObjects, provision, readSettings, useSigningKeys } from './provision.mjs';
 
 const env = {
   SESAME_MAIL_ADMIN_URL: 'http://mail-setup:8080',
@@ -17,6 +18,10 @@ const env = {
 const singletons = new Set(['SystemSettings', 'Authentication', 'Http', 'Asn', 'SpamSettings', 'MtaStageRcpt', 'MtaOutboundStrategy']);
 const immutableNames = new Set(['NetworkListener', 'MtaRoute', 'MtaTlsStrategy', 'SieveSystemScript']);
 const singletonDefaults = { Asn: { '@type': 'Disabled' } };
+
+function publicKeyOf({ privateKey: { secret } }) {
+  return createPublicKey(secret).export({ type: 'spki', format: 'der' }).toString('base64');
+}
 
 function fakeEngine(seed = {}) {
   const store = new Map();
@@ -39,11 +44,15 @@ function fakeEngine(seed = {}) {
     if (verb === 'get') {
       const visible = [...objects].filter(([id]) => (args.ids === null ? !singletons.has(type) : args.ids.includes(id)));
       return Response.json({
-        methodResponses: [[method, { list: visible.map(([id, object]) => ({ id, ...object })) }, '0']],
+        methodResponses: [[method, { list: visible.map(([id, object]) => ({ id, ...object, ...(type === 'DkimSignature' ? { publicKey: publicKeyOf(object) } : {}) })) }, '0']],
       });
     }
     const result = { created: {}, updated: {}, destroyed: [], notUpdated: {} };
     for (const [key, object] of Object.entries(args.create ?? {})) {
+      if (type === 'DkimSignature' && 'publicKey' in object) {
+        result.notCreated = { [key]: { type: 'invalidPatch', description: 'Cannot modify server set property' } };
+        continue;
+      }
       const id = singletons.has(type) ? 'singleton' : `n${next++}`;
       objects.set(id, { ...objects.get(id), ...structuredClone(object) });
       result.created[key] = { id };
@@ -337,4 +346,37 @@ test('a fresh engine keeps its own TLS strategies beside the service one', async
   const changed = fakeEngine({ MtaTlsStrategy: [{ name: 'default', allowInvalidCerts: false, tlsTimeout: 9000 }] });
   await provision(new RegistryClient({ ...settings, fetchImpl: changed.fetchImpl }), settings, () => {});
   assert.equal(changed.list('MtaTlsStrategy').find((item) => item.name === 'default').tlsTimeout, 9000);
+});
+
+function signingEngine() {
+  const engine = fakeEngine({
+    Domain: [{ name: 'example.test' }],
+    DkimSignature: ['Dkim1Ed25519Sha256', 'Dkim1RsaSha256'].map((type) => ({
+      '@type': type, domainId: 's1', selector: `old-${type}`, stage: 'active', canonicalization: 'relaxed/relaxed', privateKey: { '@type': 'Text', secret: generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }) },
+    })),
+  });
+  return { ...engine, client: new RegistryClient({ adminUrl: 'http://mail-setup:8080', adminPassword: 'fictional', fetchImpl: engine.fetchImpl }) };
+}
+
+test('new signing keys wait until their DNS records are in place, then replace the old ones', async () => {
+  const { client, list } = signingEngine();
+  const said = [];
+  await addSigningKeys(client, (line) => said.push(line));
+  assert.deepEqual(list('DkimSignature').map((key) => key.stage), ['active', 'active', 'pending', 'pending']);
+  const added = list('DkimSignature').slice(2);
+  assert.equal(said.length, 3);
+  for (const key of added) {
+    assert.equal(key.canonicalization, 'relaxed/relaxed');
+    const type = key['@type'] === 'Dkim1RsaSha256' ? 'rsa' : 'ed25519';
+    assert.equal(createPrivateKey(key.privateKey.secret).asymmetricKeyType, type);
+    assert.ok(said.includes(`${key.selector}._domainkey.example.test  v=DKIM1; k=${type}; h=sha256; p=${publicKeyOf(key)}`), said.join('\n'));
+  }
+  assert.ok(!said.join().includes('PRIVATE KEY'));
+  await assert.rejects(addSigningKeys(client), /already waiting/);
+
+  said.length = 0;
+  await useSigningKeys(client, (line) => said.push(line));
+  assert.deepEqual(list('DkimSignature').map((key) => [key.selector, key.stage]), added.map((key) => [key.selector, 'active']));
+  assert.ok(said.includes('Delete the DNS record old-Dkim1RsaSha256._domainkey.example.test.'));
+  await assert.rejects(useSigningKeys(client), /No new signing keys/);
 });

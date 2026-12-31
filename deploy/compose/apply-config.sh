@@ -24,11 +24,16 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+failed=0
 docker compose stop mail-engine >/dev/null 2>&1 || true
 docker compose up --detach --wait postgres
-docker compose --profile setup run --rm mail-provision
+docker compose --profile setup run --rm mail-provision node /provision/provision.mjs "$@" || failed=$?
+if [ "$failed" -ne 0 ] && [ "$#" -eq 0 ]; then
+	exit "$failed"
+fi
 cleanup
 trap - EXIT INT TERM
 
 unset SESAME_MAIL_SETUP_PASSWORD
 docker compose up --detach --wait
+exit "$failed"

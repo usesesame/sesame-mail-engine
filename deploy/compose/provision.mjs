@@ -1,3 +1,5 @@
+import { generateKeyPairSync } from 'node:crypto';
+
 const STALWART = 'urn:stalwart:jmap';
 const CORE = 'urn:ietf:params:jmap:core';
 const SECRETS = '/run/secrets/sesame-mail';
@@ -467,7 +469,59 @@ export async function provision(client, settings, log = console.log) {
 
 }
 
+const signingKeys = {
+  Dkim1Ed25519Sha256: { name: 'ed25519', create: () => generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }) },
+  Dkim1RsaSha256: { name: 'rsa', create: () => generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs1', format: 'pem' }) },
+};
+
+export async function addSigningKeys(client, log = console.log) {
+  await client.connect();
+  const names = new Map((await client.all('Domain')).map((domain) => [domain.id, domain.name]));
+  const keys = await client.all('DkimSignature');
+  if (keys.some((key) => key.stage === 'pending')) throw new Error('New signing keys are already waiting. Use them first.');
+  const current = keys.filter((key) => key.stage === 'active' && key['@type'] in signingKeys);
+  if (current.length === 0) throw new Error('There are no signing keys to replace.');
+  const stamp = Date.now().toString(36);
+  for (const { id, createdAt, nextTransitionAt, publicKey, ...settings } of current) {
+    const { name, create } = signingKeys[settings['@type']];
+    const privateKey = { '@type': 'Text', secret: create() };
+    await client.set('DkimSignature', { create: { new: { ...settings, selector: `${name}-${stamp}`, stage: 'pending', privateKey } } });
+  }
+  log('Add these TXT records to DNS:');
+  for (const key of (await client.all('DkimSignature')).filter((item) => item.stage === 'pending')) {
+    log(`${key.selector}._domainkey.${names.get(key.domainId)}  v=DKIM1; k=${signingKeys[key['@type']].name}; h=sha256; p=${key.publicKey}`);
+  }
+}
+
+export async function useSigningKeys(client, log = console.log) {
+  await client.connect();
+  const names = new Map((await client.all('Domain')).map((domain) => [domain.id, domain.name]));
+  const keys = await client.all('DkimSignature');
+  const waiting = keys.filter((key) => key.stage === 'pending');
+  if (waiting.length === 0) throw new Error('No new signing keys are waiting.');
+  for (const next of waiting) {
+    const old = keys.filter((key) => key.stage !== 'pending' && key.domainId === next.domainId && key['@type'] === next['@type']);
+    await client.set('DkimSignature', { update: { [next.id]: { stage: 'active' } }, destroy: old.map((key) => key.id) });
+    log(`${names.get(next.domainId)} signs with ${next.selector}.`);
+    for (const key of old) log(`Delete the DNS record ${key.selector}._domainkey.${names.get(key.domainId)}.`);
+  }
+}
+
+const actions = {
+  setup: async (client, settings) => {
+    await provision(client, settings);
+    console.log('Mail setup is complete.');
+  },
+  'add-signing-keys': (client) => addSigningKeys(client),
+  'use-signing-keys': (client) => useSigningKeys(client),
+};
+
 if (import.meta.url === `file://${process.argv[1]}`) {
+  const run = actions[process.argv[2] ?? 'setup'];
+  if (!run) {
+    console.error(`Choose one of: ${Object.keys(actions).join(', ')}.`);
+    process.exit(1);
+  }
   const { settings, problems } = readSettings();
   if (problems.length > 0) {
     console.error(`Mail setup stopped.\n${problems.map((problem) => `- ${problem}`).join('\n')}`);
@@ -477,7 +531,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   let lastError;
   for (let attempt = 0; attempt < 60; attempt += 1) {
     try {
-      await provision(client, settings);
+      await run(client, settings);
       lastError = undefined;
       break;
     } catch (error) {
@@ -490,5 +544,4 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     console.error(`Mail setup failed. ${lastError.message}`);
     process.exit(1);
   }
-  console.log('Mail setup is complete.');
 }

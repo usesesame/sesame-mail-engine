@@ -15,7 +15,7 @@ function setup() {
   mkdirSync(deploy);
   mkdirSync(bin);
   copyFileSync(join(here, 'apply-config.sh'), join(deploy, 'apply-config.sh'));
-  writeFileSync(join(bin, 'docker'), `#!/bin/sh\necho "$*" >> "${join(root, 'docker.log')}"\n`);
+  writeFileSync(join(bin, 'docker'), `#!/bin/sh\necho "$*" >> "${join(root, 'docker.log')}"\ncase "$*" in *mail-provision*node*) exit "\${PROVISION_STATUS:-0}" ;; esac\n`);
   chmodSync(join(bin, 'docker'), 0o755);
   const secrets = (name) => {
     const folder = join(root, name);
@@ -24,9 +24,9 @@ function setup() {
     writeFileSync(join(folder, 'tls.key'), 'fictional key');
     return folder;
   };
-  const run = (env = {}) => {
+  const run = (env = {}, args = []) => {
     const { SESAME_MAIL_SECRETS_DIR: _ignored, ...inherited } = process.env;
-    return spawnSync('sh', [join(deploy, 'apply-config.sh')], {
+    return spawnSync('sh', [join(deploy, 'apply-config.sh'), ...args], {
       env: { ...inherited, PATH: `${bin}:${process.env.PATH}`, ...env },
       encoding: 'utf8',
     });
@@ -79,6 +79,21 @@ test('the shell setting wins over .env, and ./secrets is the default', () => {
     const fallback = stage.run();
     assert.equal(fallback.status, 1);
     assert.match(fallback.stderr, /\.\/secrets\/tls\.crt is missing/);
+  } finally {
+    stage.cleanup();
+  }
+});
+
+test('mail starts again when replacing signing keys fails, but not after a failed setup', () => {
+  const stage = setup();
+  try {
+    const env = { SESAME_MAIL_SECRETS_DIR: stage.secrets('mail-tls'), PROVISION_STATUS: '3' };
+    assert.equal(stage.run(env, ['add-signing-keys']).status, 3);
+    assert.match(stage.dockerCalls(), /provision\.mjs add-signing-keys\n/);
+    assert.match(stage.dockerCalls(), /up --detach --wait\n$/);
+    rmSync(join(stage.root, 'docker.log'));
+    assert.equal(stage.run(env).status, 3);
+    assert.doesNotMatch(stage.dockerCalls(), /up --detach --wait\n/);
   } finally {
     stage.cleanup();
   }

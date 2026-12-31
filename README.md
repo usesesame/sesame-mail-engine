@@ -65,6 +65,20 @@ That sets up PostgreSQL and the engine and starts both. Run it again after you
 change `.env`. Receiving mail from the internet also needs port 25 and DNS
 records for your domain.
 
+If someone may have copied the keys that sign outgoing mail, replace them. Mail
+stops briefly each time.
+
+```sh
+./apply-config.sh add-signing-keys
+```
+
+Add the TXT records it prints to DNS and check that they answer. Then switch to
+the new keys and delete the old records it names:
+
+```sh
+./apply-config.sh use-signing-keys
+```
+
 [tests/sesame/README.md](tests/sesame/README.md) explains how to try the whole
 thing on one computer with made-up people.
 
