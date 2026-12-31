@@ -796,8 +796,7 @@ async function journey() {
     ])
     const submission = responses.find(([name]) => name === 'EmailSubmission/set')?.[1]
     const refusedAtSubmission = Boolean(submission?.notCreated?.s)
-    const delivered = await waitForStoredMail(grace, spoofSubject, 8).then(() => true, () => false)
-    assert.equal(delivered, false, `${label} reached Grace: ${JSON.stringify(submission)}`)
+    await assert.rejects(waitForStoredMail(grace, spoofSubject, 8), /^Error: no matching email/, `${label} reached Grace: ${JSON.stringify(submission)}`)
     if (!refusedAtSubmission) {
       const [[, status]] = await jmap(ada, [['EmailSubmission/get', { accountId, ids: [submission.created.s.id] }, '0']])
       assert.match(JSON.stringify(status.list[0]?.deliveryStatus ?? {}), /"delivered":"no"|5\.7\.\d/, `${label} was not refused: ${JSON.stringify(status)}`)
