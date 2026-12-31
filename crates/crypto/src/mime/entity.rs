@@ -50,9 +50,10 @@ impl Field {
             name if name.is_mime_header() => Field::Mime,
             _ if protection == HeaderProtection::None => Field::Unprotected,
             HeaderName::Subject => Field::Protected(baseline(Outer::Obscure)),
-            HeaderName::Comments | HeaderName::Keywords => {
-                Field::Protected(baseline(Outer::Remove))
-            }
+            HeaderName::Comments
+            | HeaderName::Keywords
+            | HeaderName::OriginalSubject
+            | HeaderName::ThreadTopic => Field::Protected(baseline(Outer::Remove)),
             HeaderName::From
             | HeaderName::Sender
             | HeaderName::ReplyTo

@@ -1028,7 +1028,7 @@ UY3qiN91OxWKK+QCnDcoiBoM\n\
             ..Default::default()
         };
         let message = MessageParser::default()
-            .parse("From: <someone@partner.test>\r\nTo: <ada@example.test>\r\nSubject: Fictional plans\r\nKeywords: Fictional label\r\n\r\nSee you there.\r\n")
+            .parse("From: <someone@partner.test>\r\nTo: <ada@example.test>\r\nSubject: Fictional plans\r\nThread-Topic: Fictional plans\r\nOriginal-Subject: Fictional plans\r\nKeywords: Fictional label\r\n\r\nSee you there.\r\n")
             .unwrap();
         let settings = stored_mail_encryption(Id::from(1u32));
         let stored = AccountEncryption::build(&settings, Some(&public_key), NOW)
