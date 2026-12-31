@@ -646,6 +646,7 @@ async function checkExternalDelivery(ada) {
 
   await checkServiceAddress(ada)
   await checkServiceCertificate(ada)
+  await checkSigningKeys(ada)
 
   step('removing the recovery address through Account')
   await confirmPassword(ada)
@@ -653,6 +654,37 @@ async function checkExternalDelivery(ada) {
   assert.equal(removed.status, 200)
   assert.equal(removed.body.user.emailVerified, false)
   await checkUnverified(ada, 'after removal')
+}
+
+async function replaceSigningKeys(action) {
+  const script = join(engineRoot, 'deploy/compose/apply-config.sh')
+  const child = spawn(script, [action], { env: engineEnvironmentInUse, stdio: ['ignore', 'pipe', 'inherit'] })
+  let output = ''
+  child.stdout.on('data', (chunk) => { output += chunk })
+  const status = await new Promise((resolve) => child.on('close', resolve))
+  assert.equal(status, 0, output)
+  return output
+}
+
+async function selectorsOfOutgoingMail(ada) {
+  const subject = `Signed ${secret(6)}`
+  const sent = await send(ada, { from: ada.key.address, to: ['reader@signed.test'], subject, text: 'Fictional signed message.' })
+  assert.ok(sent.submission?.created?.send, JSON.stringify(sent.submission ?? sent.error))
+  const { raw } = await until('the signed message', 30, () => caught.find((item) => item.raw.includes(subject)))
+  const signatures = raw.replace(/\r\n[ \t]+/g, ' ').split('\r\n').filter((line) => /^DKIM-Signature:/i.test(line))
+  return signatures.map((line) => /[;\s]s=([^;\s]+)/.exec(line)[1]).sort()
+}
+
+async function checkSigningKeys(ada) {
+  step('adding new signing keys while the old ones still sign')
+  const before = await selectorsOfOutgoingMail(ada)
+  assert.equal(before.length, 2)
+  const added = [...(await replaceSigningKeys('add-signing-keys')).matchAll(/^(\S+)\._domainkey\.\S+  v=DKIM1;/gm)].map((match) => match[1]).sort()
+  assert.equal(added.length, 2)
+  assert.deepEqual(await selectorsOfOutgoingMail(ada), before)
+  step('signing only with the new keys')
+  await replaceSigningKeys('use-signing-keys')
+  assert.deepEqual(await selectorsOfOutgoingMail(ada), added)
 }
 
 const serviceBody = 'Fictional question for the service mailbox.'
