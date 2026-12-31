@@ -50,6 +50,8 @@ const allowedExactFiles = new Set([
   'crates/smtp/src/queue/manager/retry/tests.rs',
   'crates/smtp/src/queue/spool.rs',
   'crates/common/src/cache/directory.rs',
+  'crates/common/src/storage/encryption.rs',
+  'crates/crypto/src/mime/entity.rs',
   'crates/common/src/manager/defaults.rs',
   'crates/directory/src/lib.rs',
   'crates/directory/src/backend/mod.rs',

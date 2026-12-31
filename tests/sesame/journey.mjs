@@ -368,8 +368,7 @@ export async function waitForEmail(account, predicate, seconds = 30) {
       ],
     ])
     const list = responses.find(([name]) => name === 'Email/get')[1].list
-    const found = list.find(predicate)
-    if (found) return found
+    for (const email of list) if (await predicate(email)) return email
     if (Date.now() > deadline) {
       throw new Error(`no matching email for ${account.email}; saw ${list.map((email) => email.subject).join(', ')}`)
     }
@@ -411,4 +410,19 @@ export function encryptTo(sender, recipientPublicKey, text) {
 
 export function decryptWith(owner, armored) {
   return gpg(owner.home, ['--decrypt'], armored)
+}
+
+export function encryptedPart(raw) {
+  const match = /-----BEGIN PGP MESSAGE-----[\s\S]+?-----END PGP MESSAGE-----/.exec(raw)
+  assert.ok(match, 'the stored copy holds no PGP message')
+  return match[0]
+}
+
+export function waitForStoredMail(owner, subject, seconds) {
+  return waitForEmail(owner, async (email) => {
+    assert.ok(!email.subject.includes(subject), `the stored copy shows its subject: ${subject}`)
+    if (email.subject !== '[...]') return false
+    const stored = await downloadBlob(owner, email.blobId)
+    return decryptWith(owner.key, encryptedPart(stored)).includes(`Subject: ${subject}`)
+  }, seconds)
 }

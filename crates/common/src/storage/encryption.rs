@@ -202,9 +202,8 @@ impl ToCrypto for RegistryHeaderProtection {
     fn to_crypto(self) -> HeaderProtection {
         match self {
             RegistryHeaderProtection::None => HeaderProtection::None,
-            RegistryHeaderProtection::NoConfidentiality | RegistryHeaderProtection::Baseline => {
-                HeaderProtection::Full
-            }
+            RegistryHeaderProtection::NoConfidentiality => HeaderProtection::Full,
+            RegistryHeaderProtection::Baseline => HeaderProtection::Baseline,
         }
     }
 }
