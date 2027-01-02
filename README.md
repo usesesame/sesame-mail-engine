@@ -21,10 +21,10 @@ documentation and support. Sesame is not affiliated with Stalwart Labs.
   passwords made there. Addresses, storage limits and public keys come from it too.
 - **Sealed on arrival.** New mail is normally encrypted with the person's own key
   before it is stored.
-- **The text stays here.** The account server decides whether a message may go out.
+- **The text isn't part of the question.** The account server decides whether a message may go out.
   It gets the sender and the recipients, and never the text.
-- **Gone means gone.** Deleting an account also removes its mailbox and waiting
-  mail.
+- **When an account goes, its mail goes too.** The engine removes the mailbox and the
+  mail that still waits. Backups you made before keep their copy.
 - **No borrowed trust.** Fake check results in this server's name are removed from
   incoming mail.
 - **Spam rules come in the box,** so setup doesn't download them.
