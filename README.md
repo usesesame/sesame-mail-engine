@@ -8,6 +8,9 @@
   The <a href="https://github.com/usesesame/sesame-mail">web app</a> and other mail apps pick it up.
 </p>
 
+Sesame Mail is still being built. Nobody independent has reviewed the changes made
+here.
+
 ## Standing on Stalwart's shoulders
 
 This is [Stalwart](https://github.com/stalwartlabs/stalwart) 1.2.3 by Stalwart Labs
@@ -19,8 +22,8 @@ documentation and support. Sesame is not affiliated with Stalwart Labs.
 
 - **One account.** People sign in with their Sesame account, and mail apps use app
   passwords made there. Addresses, storage limits and public keys come from it too.
-- **Sealed on arrival.** New mail is normally encrypted with the person's own key
-  before it is stored.
+- **Sealed in the mailbox.** New mail first waits in the queue as it arrived. The copy
+  in the mailbox is normally encrypted with the person's own key.
 - **The text isn't part of the question.** The account server decides whether a message may go out.
   It gets the sender and the recipients, and never the text.
 - **When an account goes, its mail goes too.** The engine removes the mailbox and the
@@ -30,7 +33,12 @@ documentation and support. Sesame is not affiliated with Stalwart Labs.
 - **Spam rules come in the box,** so setup doesn't download them.
 - Stalwart's paid features and its web admin are left out.
 
-[NOTICE](NOTICE) has the full list.
+[NOTICE](NOTICE) has a summary. To see every difference, compare with the release it
+is based on:
+
+```sh
+git diff a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+```
 
 ## Build it
 
@@ -84,5 +92,5 @@ source code.
 
 Some files and marked sections from Stalwart are only under the
 [Stalwart Enterprise License](LICENSES/LicenseRef-SEL.txt), which is not an open
-source licence. Sesame doesn't build or use them. Each file says at the top which
-licence it has.
+source licence. Sesame doesn't build or use them. Most source files name their
+licence at the top, and marked sections name their own.

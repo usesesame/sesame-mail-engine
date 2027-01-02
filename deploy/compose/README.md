@@ -6,9 +6,10 @@
 
 Do this if someone may have copied the keys. Mail stops briefly in steps 1 and 3.
 
-1. Make new keys.
+1. Go to this folder on the server and make new keys.
 
    ```sh
+   cd deploy/compose
    ./apply-config.sh add-signing-keys
    ```
 
