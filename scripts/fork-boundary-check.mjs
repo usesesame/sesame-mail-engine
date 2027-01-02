@@ -30,6 +30,7 @@ const allowedExactFiles = new Set([
   'CONTRIBUTING.md',
   'Dockerfile',
   'README.md',
+  'docs/hero.png',
   'SECURITY.md',
   'NOTICE',
   'Cargo.lock',
