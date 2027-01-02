@@ -1,35 +1,40 @@
-# Sesame Mail engine
+<h1 align="center">
+  <img src="docs/hero.png" alt="The Sesame logo and the words The post office">
+</h1>
 
-This is the mail server behind Sesame Mail. It receives, stores and sends the
-mail, and [the web app](https://github.com/usesesame/sesame-mail) and other mail
-apps connect to it.
+<p align="center">
+  <b>Every letter in Sesame Mail passes through here.</b><br>
+  This server receives the mail, keeps it and sends it on.<br>
+  The <a href="https://github.com/usesesame/sesame-mail">web app</a> and other mail apps pick it up.
+</p>
 
-It is a modified copy of [Stalwart](https://github.com/stalwartlabs/stalwart)
-1.2.3 by Stalwart Labs LLC, with a small set of changes that connect it to a
-Sesame account. Sesame is not affiliated with Stalwart Labs. If you want a mail
-server for your own use, use Stalwart itself, which has documentation and
-support.
+Sesame Mail is still being built. Nobody independent has reviewed the changes made
+here.
 
-Sesame Mail is still being built. Nobody independent has reviewed the changes
-made here.
+## Standing on Stalwart's shoulders
 
-## What is different from Stalwart
+This is [Stalwart](https://github.com/stalwartlabs/stalwart) 1.2.3 by Stalwart Labs
+LLC, a very good mail server, with a small set of changes that connect it to a
+Sesame account. Looking for a mail server of your own? Use Stalwart itself. It has
+documentation and support. Sesame is not affiliated with Stalwart Labs.
 
-- People sign in with their Sesame account, and mail apps use app passwords made
-  there. Addresses, storage limits and public keys come from the account too.
-- New mail is normally encrypted with the person's public key before it is stored.
-- The account server decides whether a message may be sent. It gets the sender
-  and the recipients, and never the text.
-- When someone deletes their account, the engine removes their mailbox and their
-  waiting mail.
-- When a message arrives with fake check results in this server's name, the
-  engine removes them.
-- The spam rules are part of the image, so setup doesn't download them.
-- The build leaves out Stalwart's paid features and its web admin.
+## What we changed
 
-[NOTICE](NOTICE) lists the changes, and
-`scripts/fork-boundary-check.mjs` fails when a file outside the agreed list
-differs from Stalwart. To see all of it, compare with the release it is based on:
+- **One account.** People sign in with their Sesame account, and mail apps use app
+  passwords made there. Addresses, storage limits and public keys come from it too.
+- **Sealed in the mailbox.** New mail first waits in the queue as it arrived. The copy
+  in the mailbox is normally encrypted with the person's own key.
+- **The text isn't part of the question.** The account server decides whether a message may go out.
+  It gets the sender and the recipients, and never the text.
+- **When an account goes, its mail goes too.** The engine removes the mailbox and the
+  mail that still waits. Backups you made before keep their copy.
+- **No borrowed trust.** Fake check results in this server's name are removed from
+  incoming mail.
+- **Spam rules come in the box,** so setup doesn't download them.
+- Stalwart's paid features and its web admin are left out.
+
+[NOTICE](NOTICE) has a summary. To see every difference, compare with the release it
+is based on:
 
 ```sh
 git diff a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
@@ -37,8 +42,7 @@ git diff a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
 
 ## Build it
 
-You need Docker with Buildx. The first build compiles everything and takes a long
-time.
+You need Docker with Buildx. The first build compiles everything, so give it time.
 
 ```sh
 docker build -t sesame-mail-engine:local .
@@ -50,62 +54,43 @@ You need Docker Compose, a running
 [sesame-server](https://github.com/usesesame/sesame-server) with Mail turned on,
 and a certificate for the mail host name.
 
-```sh
-cd deploy/compose
-cp .env.example .env
-```
+1. Make the settings file and fill it in.
 
-Fill in `.env`, put `tls.crt` and `tls.key` in `secrets/`, and run:
+   ```sh
+   cd deploy/compose
+   cp .env.example .env
+   ```
 
-```sh
-./apply-config.sh
-```
+2. Put `tls.crt` and `tls.key` in `secrets/`.
+3. Set up and start the database and the engine.
 
-That sets up PostgreSQL and the engine and starts both. Run it again after you
-change `.env`. Receiving mail from the internet also needs port 25 and DNS
-records for your domain.
+   ```sh
+   ./apply-config.sh
+   ```
 
-If someone may have copied the keys that sign outgoing mail, replace them. Mail
-stops briefly each time.
+Run the last command again after you change `.env`. To receive mail from the
+internet, you also need port 25 and DNS records for your domain.
 
-```sh
-./apply-config.sh add-signing-keys
-```
+## Find your way
 
-Add the TXT records it prints to DNS and check that they answer. Then switch to
-the new keys and delete the old records it names:
+| You want to | Go to |
+| --- | --- |
+| Try it on one computer with made-up people | [Local test](tests/sesame/README.md) |
+| Replace the keys that sign outgoing mail | [Setup guide](deploy/compose/README.md) |
+| Fix or improve something | [Contributing](CONTRIBUTING.md) |
+| Report a security problem | [Security](SECURITY.md) |
 
-```sh
-./apply-config.sh use-signing-keys
-```
+`CHANGELOG.md`, `UPGRADING/` and `install.sh` come from Stalwart and are about
+Stalwart, not this version.
 
-[tests/sesame/README.md](tests/sesame/README.md) explains how to try the whole
-thing on one computer with made-up people.
+## Licence
 
-## Project structure
-
-- `crates/` is Stalwart's code. The Sesame parts are mostly in
-  `crates/directory/src/backend/sesame/` and
-  `crates/services/src/sesame_deletions/`.
-- `deploy/compose/` holds the setup for one server.
-- `tests/sesame/` holds the tests that run the engine with an account server.
-- `resources/spam-filter/` holds the spam rules.
-- `CHANGELOG.md`, `UPGRADING/` and `install.sh` come from Stalwart and describe
-  or install Stalwart, not this version.
-
-[CONTRIBUTING.md](CONTRIBUTING.md) explains the tests and which changes belong
-here.
-
-## Licence and security
-
-The engine is licensed under the
+The engine is under the
 [GNU Affero General Public License v3.0 only](LICENSES/AGPL-3.0-only.txt). If you
 run a changed version for other people, that licence asks you to offer them its
 source code.
 
 Some files and marked sections from Stalwart are only under the
 [Stalwart Enterprise License](LICENSES/LicenseRef-SEL.txt), which is not an open
-source licence. Sesame doesn't build or use them. Each file says at the top which
-licence it has.
-
-Report security problems through [SECURITY.md](SECURITY.md), not a public issue.
+source licence. Sesame doesn't build or use them. Most source files name their
+licence at the top, and marked sections name their own.
