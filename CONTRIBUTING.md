@@ -21,6 +21,21 @@ addresses.
 If a secret reaches a branch, replace it. Amending the commit does not make it
 private again.
 
+## Where things are
+
+- `crates/` is Stalwart's code. The Sesame parts are mostly in
+  `crates/directory/src/backend/sesame/` and
+  `crates/services/src/sesame_deletions/`.
+- `deploy/compose/` holds the setup for one server.
+- `tests/sesame/` holds the tests that run the engine with an account server.
+- `resources/spam-filter/` holds the spam rules.
+
+To see every change, compare with the Stalwart release it is based on:
+
+```sh
+git diff a0b3c630c1dab5b43ab83e9c64246b3bc1b9850e
+```
+
 ## Stay inside the agreed files
 
 `scripts/fork-boundary-check.mjs` lists every file that may differ from Stalwart.
