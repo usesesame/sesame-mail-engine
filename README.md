@@ -17,8 +17,8 @@ documentation and support. Sesame is not affiliated with Stalwart Labs.
 
 ## What we changed
 
-- **One account.** People sign in with their Sesame account. Their addresses,
-  storage limits and public keys come from it.
+- **One account.** People sign in with their Sesame account, and mail apps use app
+  passwords made there. Addresses, storage limits and public keys come from it too.
 - **Sealed on arrival.** New mail is normally encrypted with the person's own key
   before it is stored.
 - **The text stays here.** The account server decides whether a message may go out.
